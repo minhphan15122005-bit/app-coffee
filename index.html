@@ -2,23 +2,67 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Knote Coffee Cart POS — Đồng bộ 4G</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    body { -webkit-tap-highlight-color: transparent; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      -webkit-tap-highlight-color: transparent;
+      -webkit-text-size-adjust: 100%;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    input, select, textarea, button { font-family: inherit; }
+
+    /* iOS tự phóng to trang khi focus input có font < 16px -> ép 16px trên mobile.
+       Đây là nguyên nhân phổ biến làm "gõ trên điện thoại bị lỗi". */
+    @media (max-width: 820px) {
+      input, select, textarea { font-size: 16px !important; }
+    }
+    /* Bỏ độ trễ 300ms và bỏ double-tap zoom trên nút */
+    button { touch-action: manipulation; }
+    input, textarea { touch-action: manipulation; }
+
+    /* Thanh cuộn phiếu */
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+
+    #toast { opacity: 0; transition: opacity .2s ease; pointer-events: none; }
+    .safe-b { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 4.5rem); }
   </style>
 </head>
-<body class="bg-slate-100 text-slate-900 min-h-screen pb-20">
+<body class="bg-slate-100 text-slate-900 min-h-screen safe-b">
   <div id="app" class="max-w-xl mx-auto min-h-screen bg-slate-50 shadow-xl flex flex-col"></div>
+  <div id="toast" class="fixed left-1/2 -translate-x-1/2 bottom-24 z-[60] px-4 py-2.5 rounded-xl text-sm font-semibold text-white shadow-lg bg-slate-900 max-w-[90vw] text-center"></div>
+
+  <script>
+    // Cho phép override cấu hình Firebase mà không sửa file này (tạo config.js).
+    window.POS_CONFIG = window.POS_CONFIG || null;
+  </script>
 
   <script type="module">
+    /* ==================================================================
+       FILE ĐƯỢC SINH TỰ ĐỘNG — ĐỪNG SỬA TRỰC TIẾP.
+       Sửa trong src/*.js rồi chạy:  node build.mjs
+       ================================================================== */
+/* ==================================================================
+   01-config.js
+   Cấu hình Firebase, chế độ demo/readonly. IMPORT phải nằm đầu file.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
     import {
       getDatabase, ref, set, onValue, runTransaction
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
-    const FIREBASE_CONFIG = {
+    /* ============================ CONFIG ============================ */
+
+    const FIREBASE_CONFIG = window.POS_CONFIG || {
       apiKey: "AIzaSyDKzt6YGVfcuJ04_CVXLz6QUuEQzxkQBXI",
       authDomain: "coffee-pos-7080e.firebaseapp.com",
       databaseURL: "https://coffee-pos-7080e-default-rtdb.asia-southeast1.firebasedatabase.app",
@@ -26,15 +70,346 @@
     };
 
     const STORAGE_KEY = 'knote_coffee_cart_pos_v3';
-    const hasFirebase = Boolean(FIREBASE_CONFIG.databaseURL && FIREBASE_CONFIG.databaseURL.startsWith('http'));
 
-    let db = null;
-    if (hasFirebase) {
-      const app = initializeApp(FIREBASE_CONFIG);
-      db = getDatabase(app);
+    const params = new URLSearchParams(location.search);
+    // ?local=1  -> chạy hoàn toàn trên máy, không nối Firebase (dùng để test hoặc dùng offline)
+    const LOCAL_ONLY = params.has('local');
+    const hasFirebase = !LOCAL_ONLY && Boolean(FIREBASE_CONFIG.databaseURL && FIREBASE_CONFIG.databaseURL.startsWith('http'));
+
+    const READONLY = params.has('readonly');
+    const DEMO = params.has('demo') || location.protocol === 'file:' ||
+      ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
+    let app = null, db = null, authReady = false;
+
+/* ==================================================================
+   02-utils.js
+   Tiện ích: escape HTML, format tiền, ngày giờ địa phương, toast.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ============================ HELPERS ============================ */
+
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function fmt(n) {
+      return Math.round(Number(n) || 0).toLocaleString('vi-VN') + 'đ';
     }
 
+    /** Ngày theo giờ máy (trước đây dùng toISOString -> lệch 7h, sai "hôm nay"). */
+    function localDateStr(d = new Date()) {
+      const t = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+      return t.toISOString().slice(0, 10);
+    }
+    const todayISO = () => localDateStr();
+
+    function localTimeStr(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    let toastTimer = null;
+    function toast(msg, kind = 'info') {
+      const el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'fixed left-1/2 -translate-x-1/2 bottom-24 z-[60] px-4 py-2.5 rounded-xl ' +
+        'text-sm font-semibold text-white shadow-lg max-w-[90vw] text-center ' +
+        (kind === 'error' ? 'bg-rose-600' : kind === 'ok' ? 'bg-emerald-600' : 'bg-slate-900');
+      el.style.opacity = '1';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.opacity = '0'; }, 2800);
+    }
+
+/* ==================================================================
+   03-auth.js
+   Băm mật khẩu (salt + SHA-256), kiểm tra mật khẩu, migrate plaintext.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ======================= MẬT KHẨU ============================== */
+
+    const canHash = Boolean(globalThis.crypto && crypto.subtle);
+
+    function randomHex(bytes = 8) {
+      const a = new Uint8Array(bytes);
+      (globalThis.crypto || {}).getRandomValues
+        ? crypto.getRandomValues(a)
+        : a.forEach((_, i) => { a[i] = Math.floor(Math.random() * 256); });
+      return [...a].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function sha256(text) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function makePassHash(pass) {
+      if (!canHash) return { salt: '', passHash: 'weak:' + pass };
+      const salt = randomHex(8);
+      return { salt, passHash: await sha256(salt + ':' + pass) };
+    }
+
+    async function verifyPass(input, u) {
+      if (u.passHash && u.passHash.startsWith('weak:')) return input === u.passHash.slice(5);
+      if (u.passHash && u.salt) return (await sha256(u.salt + ':' + input)) === u.passHash;
+      // tài khoản cũ còn lưu plaintext
+      return typeof u.password === 'string' && u.password === input;
+    }
+
+    /** Băm mật khẩu còn plaintext trong dữ liệu cũ, rồi xoá plaintext đi. */
+    async function ensurePasswords(users) {
+      let changed = false;
+      for (const u of users) {
+        if (typeof u.password === 'string') {
+          const { salt, passHash } = await makePassHash(u.password);
+          u.salt = salt;
+          u.passHash = passHash;
+          delete u.password;
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    /* --- Phiên đăng nhập --- */
+
+    /**
+     * Một lần duy nhất trên mỗi máy: đưa tài khoản admin về đăng nhập 8888 / 1
+     * (yêu cầu của chủ quán). Sau đó admin tự đổi SĐT/mật khẩu trong tab Quản trị.
+     */
+    async function ensureDefaultAdmin() {
+      const FLAG = 'knote_admin_8888_v1';
+      try {
+        if (localStorage.getItem(FLAG) === '1') return false;
+        if ((state.users || []).some((u) => String(u.phone) === '8888')) {
+          localStorage.setItem(FLAG, '1');
+          return false;
+        }
+
+        let admin = state.users.find((u) => u.role === 'admin');
+        if (!admin) {
+          admin = { id: 'u-admin', name: 'Chủ quán', role: 'admin', cartId: 'all', phone: '8888' };
+          state.users.push(admin);
+        }
+        admin.phone = '8888';
+
+        // Chỉ đặt mật khẩu khi tài khoản chưa có hash nào.
+        // Nếu đã có hash nghĩa là mật khẩu đã được thiết lập — KHÔNG reset về '1'
+        // (tránh việc mở app trên máy mới lại âm thầm đổi mật khẩu admin).
+        if (!(hasFirebase && authReady) && !admin.passHash && !admin.salt) {
+          const { salt, passHash } = await makePassHash('1');
+          admin.salt = salt;
+          admin.passHash = passHash;
+          delete admin.password;
+        }
+
+        saveLocal();
+        await pushUser(admin);
+        localStorage.setItem(FLAG, '1');
+        console.log('[POS] Đã đặt đăng nhập admin: SĐT 8888');
+        return true;
+      } catch (e) {
+        console.warn('[POS] ensureDefaultAdmin lỗi:', e);
+        return false;
+      }
+    }
+
+    function enterSession(u) {
+      if (!u) return;
+      state.currentUserId = u.id;
+      syncCurrentUser();
+      state.selectedCartId = u.role === 'admin' ? 'all' : (u.cartId || 'all');
+      state.activeTab = 'pos';
+      state.passPrompt = null;
+      state.modalOrderItem = null;
+      state.previewRole = null;
+      state.editUser = null;
+      saveLocal();
+      scheduleRender();
+    }
+
+    /** Email nội bộ cho Firebase Auth: dùng SĐT, không cần hộp thư thật. */
+    function loginEmailOf(u) {
+      if (u?.email) return u.email;
+      const phone = String(u?.phone || '').replace(/\s+/g, '');
+      return phone ? phone + '@knote.local' : '';
+    }
+
+    /** Tạo tài khoản đăng nhập thật trên Firebase Auth mà không làm mất phiên của admin
+        (dùng app phụ rồi xoá). Cần bật Email/Password provider trong Firebase Console. */
+    async function createAuthAccount(phone, password) {
+      const appMod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js');
+      const authMod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
+      const secondary = initializeApp(FIREBASE_CONFIG, 'creator-' + Date.now());
+      try {
+        const sAuth = authMod.getAuth(secondary);
+        const cred = await authMod.createUserWithEmailAndPassword(sAuth, loginEmailOf({ phone }), password);
+        await authMod.signOut(sAuth);
+        return cred.user.uid;
+      } finally {
+        try { await appMod.deleteApp(secondary); } catch {}
+      }
+    }
+
+/* ==================================================================
+   04-db.js
+   Chuyển đổi mảng <-> object Firebase, ghi 1 đường dẫn, listener realtime.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ====================== DANH SÁCH <-> DB ======================= */
+
+    // DB lưu { id: item } -> tránh lỗi lệch index khi array thay đổi thứ tự.
+    function listToDB(arr) {
+      const out = {};
+      for (const item of arr || []) {
+        if (!item || !item.id) continue;
+        out[item.id] = item;
+      }
+      return out;
+    }
+
+    function listFromDB(val) {
+      if (!val) return [];
+      if (Array.isArray(val)) return val.filter(Boolean);
+      const keys = Object.keys(val);
+      if (!keys.length) return [];
+      const numeric = keys.every(k => /^\d+$/.test(k));
+      if (numeric) {
+        return keys.sort((a, b) => Number(a) - Number(b)).map(k => val[k]).filter(Boolean);
+      }
+      return keys.map(k => ({ id: k, ...val[k] })).filter(x => x && x.id);
+    }
+
+    // Lưu ý: KHÔNG buộc authReady, vì RTDB hiện đang mở (rules = true) và apiKey đã hết hiệu lực.
+    // Khi bạn bật Anonymous Auth + rules "auth != null" thì đổi thành: db && authReady && !READONLY
+    const writable = () => Boolean(db) && !READONLY;
+
+    /** CHỈ dùng để khởi tạo dữ liệu mẫu (admin).
+        Không dùng cho thao tác thường: ghi đè cả 8 nhánh sẽ xoá thay đổi của người khác
+        (lost update) và không thể phân quyền bằng rules. */
+    async function seedCatalog() {
+      saveLocal();
+      if (!writable()) {
+        if (READONLY) toast('Đang ở chế độ chỉ đọc, không ghi lên Firebase', 'error');
+        return;
+      }
+      try {
+        await Promise.all([
+          set(ref(db, 'pos/carts'), listToDB(state.carts)),
+          set(ref(db, 'pos/users'), listToDB(state.users)),
+          set(ref(db, 'pos/materials'), listToDB(state.materials)),
+          set(ref(db, 'pos/toppings'), listToDB(state.toppings)),
+          set(ref(db, 'pos/menu'), listToDB(state.menu)),
+          set(ref(db, 'pos/expenses'), state.expenses),
+          set(ref(db, 'pos/deletedLogs'), state.deletedLogs),
+          set(ref(db, 'pos/shiftClosings'), state.shiftClosings)
+        ]);
+        state.needsSeed = false;
+      } catch (e) {
+        console.error(e);
+        toast('Không ghi được lên Firebase: ' + (e && e.message ? e.message : e), 'error');
+      }
+    }
+
+    /** Ghi đúng một đường dẫn. Trả về false nếu không ghi được. */
+    async function dbSet(path, value) {
+      if (!writable()) return false;
+      try {
+        await set(ref(db, path), value);
+        return true;
+      } catch (e) {
+        console.error('[POS] dbSet lỗi', path, e);
+        toast('Chưa đồng bộ được lên cloud', 'error');
+        return false;
+      }
+    }
+
+    function startRealtimeListeners() {
+      if (!db) return;
+      const paths = ['carts', 'users', 'materials', 'toppings', 'menu', 'expenses', 'deletedLogs', 'shiftClosings'];
+      // Chỉ path lõi mới dùng để kết luận "DB trống". expenses/deletedLogs/shiftClosings
+      // rỗng là bình thường, trước đây bị tính nhầm thành DB trống.
+      const CORE = new Set(['carts', 'users', 'materials', 'toppings', 'menu']);
+      const seen = new Set();
+      const coreSeen = new Set();
+      const coreMissing = new Set();
+
+      const checkSeed = () => {
+        if (coreSeen.size === CORE.size && coreMissing.size >= 3 && !state.needsSeed) {
+          state.needsSeed = true;
+          scheduleRender();
+        }
+      };
+
+      paths.forEach((key) => {
+        onValue(ref(db, 'pos/' + key), (snap) => {
+          const val = snap.val();
+          const isFirstSnapshot = !seen.has(key);
+          seen.add(key);
+          if (CORE.has(key) && isFirstSnapshot) {
+            coreSeen.add(key);
+            if (!val) coreMissing.add(key);
+            checkSeed();
+          }
+
+          if (!val) return;
+          const incoming = listFromDB(val);
+          if (key === 'users') {
+            // giữ passHash cục bộ nếu bản trên cloud chưa có
+            incoming.forEach(u => {
+              const local = state.users.find(x => x.id === u.id || (x.phone && x.phone === u.phone));
+              if (local && !u.passHash && local.passHash) {
+                u.passHash = local.passHash;
+                u.salt = local.salt;
+              }
+            });
+            state.plainUserCount = incoming.filter(x => typeof x.password === 'string').length;
+          }
+          if (key === 'shiftClosings') {
+            incoming.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+          }
+          if (JSON.stringify(incoming) === JSON.stringify(state[key])) return;
+          state[key] = incoming;
+          saveLocal();
+          scheduleRender();
+        });
+      });
+
+      onValue(ref(db, 'pos/orders'), (snap) => {
+        const val = snap.val();
+        if (!val) return;
+        const incoming = listFromDB(val)
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        if (JSON.stringify(incoming) === JSON.stringify(state.orders)) return;
+        state.orders = incoming;
+        saveLocal();
+        scheduleRender();
+      });
+
+      scheduleRender();
+    }
+
+    async function pushUser(u) {
+      if (!writable() || !u) return;
+      try {
+        await set(ref(db, 'pos/users/' + u.id), u);
+      } catch (e) {
+        console.error(e);
+        toast('Chưa đồng bộ được tài khoản lên cloud', 'error');
+      }
+    }
+
+﻿/* ==================================================================
+   05-state.js
+   State mặc định, đọc/ghi localStorage, phiếu (bill) của từng khách.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ============================ STATE ============================ */
+
     const DEFAULT_STATE = {
+      // Chỉ lưu ID; vai trò luôn đọc lại từ danh sách users (không tin dữ liệu lưu trong máy).
+      currentUserId: null,
       currentUser: null,
       selectedCartId: 'all',
       activeTab: 'pos',
@@ -43,7 +418,7 @@
         { id: 'cart-2', name: 'Xe 02 — Công viên Gia Định' }
       ],
       users: [
-        { id: 'u-admin', name: 'Chủ quán', phone: '0900000001', password: '123', role: 'admin', cartId: 'all' },
+        { id: 'u-admin', name: 'Chủ quán', phone: '8888', password: '1', role: 'admin', cartId: 'all' },
         { id: 'u-mgr', name: 'Quản lý Xe 01', phone: '0900000002', password: '123', role: 'manager', cartId: 'cart-1' },
         { id: 'u-staff', name: 'Nhân viên Xe 01', phone: '0900000003', password: '123', role: 'staff', cartId: 'cart-1' }
       ],
@@ -77,24 +452,55 @@
           recipe: [{ materialId: 'm-cup', qty: 1 }]
         }
       ],
-      cart: [],
-      discount: 0,
-      surcharge: 0,
-      priceNote: '',
+      // Mỗi "phiếu" là bill của 1 khách. Nhiều phiếu cùng lúc = nhiều khách đang chờ.
+      tickets: [],
+      activeTicketId: null,
       paymentMethod: 'cash',
       orders: [],
       deletedLogs: [],
       shiftClosings: [],
       expenses: [],
       searchQuery: '',
-      modalOrderItem: null
+      modalOrderItem: null,
+      passPrompt: null,
+      ticketListOpen: false,
+      previewRole: null,
+      editUser: null,
+      fromDate: todayISO(),
+      toDate: todayISO(),
+      needsSeed: false,
+      plainUserCount: 0
     };
 
     function loadLocal() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (!raw) return structuredClone(DEFAULT_STATE);
-        return { ...structuredClone(DEFAULT_STATE), ...JSON.parse(raw) };
+        const saved = JSON.parse(raw);
+        const merged = { ...structuredClone(DEFAULT_STATE), ...saved, modalOrderItem: null };
+
+        // Tương thích bản cũ: trước đây chỉ có 1 bill (cart) -> chuyển thành phiếu đầu tiên.
+        if (Array.isArray(saved.cart) && !Array.isArray(saved.tickets)) {
+          const hasOld = saved.cart.length || Number(saved.discount) || Number(saved.surcharge);
+          merged.tickets = hasOld ? [{
+            id: 'tk-migrated',
+            note: '',
+            items: saved.cart || [],
+            discount: Number(saved.discount) || 0,
+            surcharge: Number(saved.surcharge) || 0,
+            priceNote: saved.priceNote || '',
+            createdAt: new Date().toISOString()
+          }] : [];
+          merged.activeTicketId = merged.tickets[0]?.id || null;
+        }
+        delete merged.cart;
+        delete merged.discount;
+        delete merged.surcharge;
+        delete merged.priceNote;
+        // Phiên đăng nhập: chỉ giữ id, không giữ role trong máy (chống sửa localStorage để nâng quyền).
+        if (!merged.currentUserId && saved.currentUser?.id) merged.currentUserId = saved.currentUser.id;
+        merged.currentUser = null;
+        return merged;
       } catch {
         return structuredClone(DEFAULT_STATE);
       }
@@ -103,58 +509,217 @@
     let state = loadLocal();
 
     function saveLocal() {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          ...state,
+          modalOrderItem: null,
+          currentUser: null,   // không bao giờ lưu vai trò xuống máy
+          passPrompt: null,
+        }));
+      } catch (e) { console.warn('localStorage full?', e); }
     }
 
-    async function syncSharedCatalog() {
-      saveLocal();
-      if (!db) return;
-      await Promise.all([
-        set(ref(db, 'pos/carts'), state.carts),
-        set(ref(db, 'pos/users'), state.users),
-        set(ref(db, 'pos/materials'), state.materials),
-        set(ref(db, 'pos/toppings'), state.toppings),
-        set(ref(db, 'pos/menu'), state.menu),
-        set(ref(db, 'pos/expenses'), state.expenses),
-        set(ref(db, 'pos/deletedLogs'), state.deletedLogs),
-        set(ref(db, 'pos/shiftClosings'), state.shiftClosings)
-      ]);
+/* ==================================================================
+   06-rbac.js
+   Bảng quyền TABS/PERMS, kiểm tra quyền, hỏi lại mật khẩu.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ======================= PHÂN QUYỀN (RBAC) ======================= */
+
+    const TABS = {
+      pos:    { label: 'Bán hàng',   roles: ['admin', 'manager', 'staff'] },
+      orders: { label: 'Đơn & Hủy',  roles: ['admin', 'manager', 'staff'] },
+      shift:  { label: 'Chốt ca',    roles: ['admin', 'manager', 'staff'] },
+      stock:  { label: 'Kho',        roles: ['admin', 'manager', 'staff'] },
+      manage: { label: 'Quản lý xe', roles: ['manager'] },
+      admin:  { label: 'Quản trị',   roles: ['admin'] },
+    };
+
+    // Bảng quyền duy nhất. Mọi hành động đều phải đi qua requirePerm().
+    const PERMS = {
+      'pos.sell':        ['admin', 'manager', 'staff'],
+      'pos.discount':    ['admin', 'manager'],       // staff không được tự giảm giá
+      'pos.clear':       ['admin', 'manager'],
+      'orders.delete':   ['admin', 'manager'],
+      'orders.view_all': ['admin'],
+      'shift.close':     ['admin', 'manager', 'staff'],
+      'stock.view':      ['admin', 'manager', 'staff'],
+      'stock.transfer':  ['admin'],
+      'stock.receive':   ['admin'],
+      'menu.manage':     ['admin'],
+      'expense.add':     ['admin', 'manager'],
+      'report.profit':   ['admin', 'manager'],
+      'users.manage':    ['admin'],
+      'cart.switch':     ['admin'],
+    };
+
+    class PermError extends Error {
+      constructor(perm) {
+        super('PERM_DENIED: ' + perm);
+        this.name = 'PermError';
+        this.perm = perm;
+      }
     }
 
-    function startRealtimeListeners() {
-      if (!db) return;
+    // Lỗi phân quyền không làm ồn console (không phải bug).
+    window.addEventListener('error', (e) => {
+      if (e.error instanceof PermError) e.preventDefault();
+    });
 
-      const paths = ['carts', 'users', 'materials', 'toppings', 'menu', 'expenses', 'deletedLogs', 'shiftClosings'];
-      paths.forEach((key) => {
-        onValue(ref(db, `pos/${key}`), (snap) => {
-          const val = snap.val();
-          if (val) {
-            state[key] = Array.isArray(val) ? val : Object.values(val);
-            saveLocal();
-            render();
-          } else {
-            set(ref(db, `pos/${key}`), state[key]);
-          }
-        });
+    function allowedTabs(role) {
+      return Object.keys(TABS).filter((k) => TABS[k].roles.includes(role));
+    }
+
+    /**
+     * Vai trò đang có hiệu lực.
+     * Admin có thể "xem thử" giao diện manager/staff → quyền bị hạ xuống đúng vai trò đó
+     * và mọi thao tác ghi đều bị chặn (chỉ xem).
+     */
+    function effectiveRole() {
+      const real = state.currentUser?.role;
+      if (!real) return null;
+      if (real === 'admin' && state.previewRole) return state.previewRole;
+      return real;
+    }
+
+    function isPreviewing() {
+      return Boolean(state.previewRole) && state.currentUser?.role === 'admin';
+    }
+
+    function can(perm) {
+      const role = effectiveRole();
+      return Boolean(role) && (PERMS[perm] || []).includes(role);
+    }
+
+    function requirePerm(perm) {
+      if (isPreviewing()) {
+        toast('Đang xem thử giao diện — thoát xem thử để thao tác', 'error');
+        throw new PermError(perm);
+      }
+      if (!can(perm)) {
+        toast('Bạn không có quyền thực hiện việc này', 'error');
+        throw new PermError(perm);
+      }
+    }
+
+    /** Vai trò luôn lấy từ danh sách users (nguồn sự thật), không lấy từ bản lưu trên máy. */
+    function syncCurrentUser() {
+      const found = state.currentUserId
+        ? state.users.find((u) => u.id === state.currentUserId)
+        : null;
+      state.currentUser = found || null;
+      return state.currentUser;
+    }
+
+    /** Chặn tab không thuộc quyền: kể cả khi ai đó sửa state/localStorage. */
+    function validTabFor() {
+      const role = effectiveRole();
+      if (!role) return 'pos';
+      const tabs = allowedTabs(role);
+      return tabs.includes(state.activeTab) ? state.activeTab : (tabs[0] || 'pos');
+    }
+
+    /* ---- Hỏi lại mật khẩu trước thao tác nguy hiểm ---- */
+
+    function askPassword(label) {
+      return new Promise((resolve) => {
+        state.passPrompt = { label, resolve };
+        scheduleRender();
       });
+    }
 
-      onValue(ref(db, 'pos/orders'), (snap) => {
-        const val = snap.val();
-        if (val) {
-          state.orders = Object.values(val).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-          saveLocal();
-          render();
+    async function verifyCurrentPassword(pass) {
+      const u = state.currentUser;
+      if (!u) return false;
+      if (hasFirebase && authReady && u.email) {
+        try {
+          const mod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
+          const cred = mod.EmailAuthProvider.credential(u.email, pass);
+          await mod.reauthenticateWithCredential(mod.getAuth(app).currentUser, cred);
+          return true;
+        } catch (e) {
+          console.warn('[POS] reauth lỗi:', e && e.message);
+          return false;
         }
-      });
+      }
+      return verifyPass(pass, u);
     }
 
-    function fmt(n) {
-      return Math.round(Number(n) || 0).toLocaleString('vi-VN') + 'đ';
+    /** Bọc thao tác nguy hiểm: bắt nhập lại mật khẩu của chính người đang đăng nhập. */
+    async function withReauth(label, fn) {
+      const u = state.currentUser;
+      if (!u) return;
+      const pass = await askPassword(label);
+      if (pass === null || pass === '') return;
+      if (!(await verifyCurrentPassword(pass))) {
+        toast('Mật khẩu không đúng', 'error');
+        return;
+      }
+      return fn();
     }
 
-    function todayISO() {
-      return new Date().toISOString().slice(0, 10);
+/* ==================================================================
+   07-ticket.js
+   Hàm tính tiền của một phiếu.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ======================= PHIẾU (BILL) ========================== */
+
+    function ticketSubtotal(t) {
+      return (t?.items || []).reduce((s, it) => s + Number(it.unitPrice || 0) * Number(it.qty || 1), 0);
     }
+
+    function ticketTotal(t) {
+      return Math.max(0, ticketSubtotal(t) - (Number(t?.discount) || 0) + (Number(t?.surcharge) || 0));
+    }
+
+    function ticketQty(t) {
+      return (t?.items || []).reduce((s, it) => s + Number(it.qty || 1), 0);
+    }
+
+    function ticketLabel(t) {
+      const note = String(t?.note || '').trim();
+      if (note) return note;
+      const i = state.tickets.findIndex(x => x.id === t.id);
+      return 'Khách ' + (i + 1);
+    }
+
+    function addTicket(note = '') {
+      const t = {
+        id: 'tk-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+        note: String(note || '').slice(0, 60),
+        items: [],
+        discount: 0,
+        surcharge: 0,
+        priceNote: '',
+        createdAt: new Date().toISOString()
+      };
+      state.tickets.push(t);
+      state.activeTicketId = t.id;
+      saveLocal();
+      return t;
+    }
+
+    function getActiveTicket() {
+      let t = state.tickets.find(x => x.id === state.activeTicketId);
+      if (!t) {
+        t = state.tickets[0] || null;
+        if (t) state.activeTicketId = t.id;
+      }
+      return t;
+    }
+
+    /** Luôn có ít nhất 1 phiếu trống để bán. */
+    function ensureTicket() {
+      return getActiveTicket() || addTicket();
+    }
+
+/* ==================================================================
+   08-calc-stock.js
+   Doanh thu theo xe, giá vốn món, trừ/hoàn kho.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ============================ TÍNH TOÁN ========================= */
 
     function getDishCost(dish) {
       if (dish.manualCost !== null && dish.manualCost !== '' && !Number.isNaN(Number(dish.manualCost))) {
@@ -169,38 +734,103 @@
     function getTodaySummaryByCart(cartId) {
       const todayStr = todayISO();
       const todayOrders = state.orders.filter(o => {
-        const orderDate = (o.createdAt || '').slice(0, 10);
+        const orderDate = localDateStr(new Date(o.createdAt || 0));
         const matchCart = cartId === 'all' ? true : o.cartId === cartId;
         return orderDate === todayStr && matchCart && !o.deleted;
       });
 
-      let cashTotal = 0;
-      let transferTotal = 0;
-      let totalCost = 0;
-      let totalCups = 0;
+      let cashTotal = 0, transferTotal = 0, totalCost = 0, totalCups = 0;
 
       todayOrders.forEach(o => {
-        if (o.paymentMethod === 'cash') cashTotal += o.finalTotal;
-        else transferTotal += o.finalTotal;
-        totalCost += o.totalCost || 0;
-        totalCups += (o.items || []).reduce((sum, it) => sum + (it.qty || 1), 0);
+        const amount = Number(o.finalTotal) || 0;
+        if (o.paymentMethod === 'cash') cashTotal += amount;
+        else transferTotal += amount;
+        totalCost += Number(o.totalCost) || 0;
+        totalCups += (o.items || []).reduce((sum, it) => sum + (Number(it.qty) || 1), 0);
       });
 
       return {
         totalRevenue: cashTotal + transferTotal,
-        cashTotal,
-        transferTotal,
-        totalCost,
+        cashTotal, transferTotal, totalCost,
         grossProfit: (cashTotal + transferTotal) - totalCost,
         totalCups,
         orderCount: todayOrders.length
       };
     }
 
+    /* ============================ KHO ============================== */
+
+    async function adjustCartStock(matId, cartId, delta) {
+      const mat = state.materials.find(m => m.id === matId);
+      if (!mat) return false;
+      mat.cartStock = mat.cartStock || {};
+      mat.cartStock[cartId] = (Number(mat.cartStock[cartId]) || 0) + delta;
+      if (!writable()) { saveLocal(); return true; }
+      try {
+        await runTransaction(ref(db, 'pos/materials/' + matId + '/cartStock/' + cartId), (cur) => {
+          return (Number(cur) || 0) + delta;
+        });
+      } catch (e) {
+        console.error('transaction failed', e);
+        toast('Không cập nhật được tồn kho trên cloud', 'error');
+      }
+      saveLocal();
+      return true;
+    }
+
+    /** Trừ kho theo công thức món + topping. */
+    async function applyRecipeStock(items, cartId, direction) {
+      for (const item of items) {
+        const dish = state.menu.find(d => d.id === item.dishId);
+        if (dish) {
+          for (const r of (dish.recipe || [])) {
+            await adjustCartStock(r.materialId, cartId, -r.qty * item.qty * direction);
+          }
+        }
+        for (const tId of (item.toppingIds || [])) {
+          const top = state.toppings.find(t => t.id === tId);
+          if (top) {
+            for (const r of (top.recipe || [])) {
+              await adjustCartStock(r.materialId, cartId, -r.qty * item.qty * direction);
+            }
+          }
+        }
+      }
+    }
+
+﻿/* ==================================================================
+   09-render.js
+   Toàn bộ giao diện: banner, lưới món, dải phiếu, render().
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ============================ RENDER =========================== */
+
+    let rafId = null;
+    function scheduleRender() {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        render();
+      });
+    }
+
+    /* Chặn render khi bàn phím tiếng Việt đang ghép dấu (composition).
+       Không có guard này, mỗi lần gõ dấu là DOM bị thay -> chữ bị nuốt. */
+    let composing = false;
+    let renderDeferred = false;
+    document.addEventListener('compositionstart', () => { composing = true; }, true);
+    document.addEventListener('compositionend', () => {
+      composing = false;
+      if (renderDeferred) {
+        renderDeferred = false;
+        scheduleRender();
+      }
+    }, true);
+
     function renderTodayRevenueBanner(user, selectedCartId) {
       const targetCart = user.role === 'admin' ? selectedCartId : user.cartId;
       const s = getTodaySummaryByCart(targetCart);
-      const isOwner = user.role === 'admin';
+      const isOwner = (PERMS['report.profit'] || []).includes(user.role);
       const cartLabel = targetCart === 'all'
         ? 'Tất cả xe'
         : (state.carts.find(c => c.id === targetCart)?.name || targetCart);
@@ -208,7 +838,7 @@
       return `
         <div class="mb-3">
           <div class="flex items-center justify-between mb-1.5">
-            <span class="text-xs font-semibold text-slate-600">Doanh thu hôm nay (${cartLabel})</span>
+            <span class="text-xs font-semibold text-slate-600">Doanh thu hôm nay (${esc(cartLabel)})</span>
             <span class="text-[11px] text-slate-400">${s.orderCount} đơn • ${s.totalCups} ly</span>
           </div>
           <div class="grid grid-cols-3 gap-2">
@@ -241,190 +871,1136 @@
       `;
     }
 
-    async function deductStockSafe(matIndex, cartId, qtyToDeduct) {
-      const mat = state.materials[matIndex];
-      if (!mat) return;
-      mat.cartStock = mat.cartStock || {};
-      mat.cartStock[cartId] = (Number(mat.cartStock[cartId]) || 0) - qtyToDeduct;
+    function securityBanner(u) {
+      if (!hasFirebase || READONLY) return '';
+      if (u.role !== 'admin') return '';   // nhân viên không cần thấy cảnh báo hạ tầng
+      const items = [];
 
-      if (db) {
-        await runTransaction(ref(db, `pos/materials/${matIndex}/cartStock/${cartId}`), (cur) => {
-          return (Number(cur) || 0) - qtyToDeduct;
-        });
+      if (u.role === 'admin' && state.plainUserCount > 0) {
+        items.push(`
+          <div class="bg-rose-50 border border-rose-300 rounded-xl p-3">
+            <div class="text-xs font-bold text-rose-900">
+              ${state.plainUserCount} tài khoản đang lưu MẬT KHẨU DẠNG CHỮ THƯỜNG và database đang mở công khai
+            </div>
+            <div class="text-[11px] text-rose-800 mt-0.5 mb-2">
+              Ai biết địa chỉ database đều đọc được toàn bộ mật khẩu này. Bấm để đổi sang hash có muối (không thể đảo ngược).
+            </div>
+            <button onclick="posActions.migratePasswords()" class="w-full bg-rose-600 text-white font-bold py-2 rounded-xl text-xs">
+              Mã hoá mật khẩu ngay
+            </button>
+          </div>
+        `);
       }
+
+      if (!authReady) {
+        items.push(`
+          <div class="bg-amber-50 border border-amber-300 rounded-xl p-3">
+            <div class="text-xs font-bold text-amber-900">Database đang mở — chưa có xác thực</div>
+            <div class="text-[11px] text-amber-800 mt-1 leading-relaxed">
+              Bất kỳ ai biết URL đều <b>đọc và ghi</b> được (kể cả xoá đơn, sửa giá, tạo tài khoản admin).
+              Nguyên nhân: Realtime DB rules đang để <code>.read/.write = true</code> và API key
+              <code>AIzaSyDK…</code> đã hết hiệu lực nên không thể bật đăng nhập ẩn danh.
+            </div>
+            <div class="text-[11px] text-amber-900 mt-1.5">
+              Cách sửa: Firebase Console → Project settings → lấy Web API key mới →
+              Authentication → bật Anonymous → dán nội dung <code>database.rules.json</code> vào Realtime DB Rules.
+            </div>
+          </div>
+        `);
+      }
+
+      if (!items.length) return '';
+      return `<div class="space-y-2 mb-3">${items.join('')}</div>`;
     }
 
-    window.posActions = {
+    function seedBanner() {
+      if (!state.needsSeed) return '';
+      return `
+        <div class="mb-3 bg-amber-50 border border-amber-300 rounded-xl p-3">
+          <div class="text-xs font-bold text-amber-900">Firebase chưa có dữ liệu</div>
+          <div class="text-[11px] text-amber-800 mt-0.5 mb-2">
+            App đang chạy bằng dữ liệu mẫu trong máy. Bấm để đẩy dữ liệu mẫu lên cloud cho các máy khác cùng dùng.
+          </div>
+          <button onclick="posActions.seedRemote()" class="w-full bg-amber-600 text-white font-bold py-2 rounded-xl text-xs">
+            Khởi tạo dữ liệu mẫu lên Firebase
+          </button>
+        </div>
+      `;
+    }
+
+    /* ============ CẬP NHẬT CỤC BỘ (không thay toàn bộ DOM) ============ */
+
+    function menuGridHtml() {
+      const u = state.currentUser;
+      const q = (state.searchQuery || '').toLowerCase();
+      const list = state.menu.filter(d => String(d.name).toLowerCase().includes(q));
+      return list.map(d => `
+        <button onclick="posActions.openDishModal('${esc(d.id)}')" class="bg-white border rounded-2xl p-3 text-left shadow-sm active:scale-[.98] transition">
+          <div class="font-bold text-sm text-slate-900">${esc(d.name)}</div>
+          <div class="text-blue-600 font-extrabold text-sm mt-1">${fmt(d.price)}</div>
+          ${u && can('report.profit') ? `<div class="text-[11px] text-slate-400 mt-0.5">Cost: ${fmt(getDishCost(d))}</div>` : ''}
+        </button>
+      `).join('') || `<div class="col-span-2 text-xs text-slate-400 py-4 text-center">Không tìm thấy món</div>`;
+    }
+
+    function renderMenuGrid() {
+      const el = document.getElementById('menuGrid');
+      if (el) el.innerHTML = menuGridHtml();
+    }
+
+    function ticketChipHtml(t, i, active) {
+      const qty = ticketQty(t);
+      return `
+        <button onclick="posActions.selectTicket('${esc(t.id)}')"
+          data-active="${active ? '1' : '0'}"
+          class="text-left rounded-xl border px-2 py-1.5 max-w-[47%] ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-800 border-slate-200'}">
+          <div class="flex items-baseline gap-1 min-w-0">
+            <span class="text-[10px] font-black text-slate-400">${i + 1}</span>
+            <span class="text-xs font-bold truncate">${esc(ticketLabel(t))}</span>
+          </div>
+          <div class="text-[10px] ${active ? 'text-slate-300' : 'text-slate-500'}">${qty} ly · ${fmt(ticketTotal(t))}</div>
+        </button>`;
+    }
+
+    /** Dải phiếu: đông khách thì chỉ hiện phiếu đang chọn + nút mở danh sách đầy đủ.
+        (Trước đây cuộn ngang + ẩn thanh cuộn nên từ phiếu thứ 5 trở đi bị khuất.) */
+    function ticketStripHtml() {
+      const all = state.tickets;
+      const MAX = 6;
+      if (all.length <= MAX) {
+        return all.map((t, i) => ticketChipHtml(t, i, t.id === state.activeTicketId)).join('');
+      }
+      const idx = Math.max(0, all.findIndex(t => t.id === state.activeTicketId));
+      return ticketChipHtml(all[idx], idx, true) + `
+        <button onclick="posActions.openTicketList()"
+          class="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-600">
+          Tất cả ${all.length} phiếu →
+        </button>`;
+    }
+
+    function updateTicketStrip() {
+      const el = document.getElementById('ticketStrip');
+      if (el) el.innerHTML = ticketStripHtml();
+    }
+
+    function syncPayButton() {
+      const t = getActiveTicket();
+      if (!t) return;
+      const btn = document.getElementById('payBtn');
+      if (btn) btn.textContent = 'Thanh toán ' + fmt(ticketTotal(t));
+      const qtyEl = document.getElementById('billQty');
+      if (qtyEl) qtyEl.textContent = ticketQty(t) + ' ly';
+    }
+
+    const TAB_BODIES = {
+      pos: bodyForPos,
+      orders: bodyForOrders,
+      shift: bodyForShift,
+      stock: bodyForStock,
+      manage: bodyForManage,
+      admin: bodyForAdmin,
+    };
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+      // Đang gõ tiếng Việt (IME đang ghép dấu) mà render lại sẽ nuốt dấu / đóng bàn phím.
+      if (composing) { renderDeferred = true; return; }
+      const u = syncCurrentUser();
+      if (u) {
+        // Chặn leo quyền: tab phải nằm trong danh sách vai trò được phép.
+        // Kể cả khi ai đó sửa state/localStorage thành 'admin' cũng bị kéo về tab hợp lệ.
+        state.activeTab = validTabFor();
+        // Không phải admin thì luôn bị khoá vào xe của mình.
+        if (effectiveRole() !== 'admin') state.selectedCartId = u.cartId || 'all';
+      }
+      const tabs = u ? allowedTabs(effectiveRole()) : [];
+      // Người dùng "như đang thấy": khi admin xem thử thì vai trò bị hạ xuống
+      const viewU = u ? { ...u, role: effectiveRole() } : null;
+      const previewing = isPreviewing();
+
+      const syncBadge = !hasFirebase
+        ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">Lưu trên máy</span>`
+        : READONLY
+          ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 font-bold">Chỉ đọc</span>`
+          : authReady
+            ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">4G Realtime</span>`
+            : `<span title="Không bật được Firebase Auth (API key đã hết hiệu lực) — mật khẩu được kiểm tra trên máy này"
+                 class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">Đăng nhập cục bộ</span>`;
+
+      // (Đã bỏ các nút "chạm 1 vai trò" ở màn hình đăng nhập — đăng nhập bằng SĐT + mật khẩu)
+
+      if (!u) {
+        root.innerHTML = `
+          <div class="p-6 flex-1 flex flex-col justify-center">
+            <div class="flex items-center gap-2 mb-1">
+              <h1 class="text-2xl font-black text-slate-900">Knote Coffee Cart POS</h1>
+              ${syncBadge}
+            </div>
+            <p class="text-sm text-slate-500 mb-5">Đăng nhập bằng SĐT và mật khẩu đã được cấp</p>
+            <form onsubmit="posActions.loginForm(event)" class="bg-white p-4 rounded-2xl border space-y-3">
+              <input id="loginPhone" inputmode="tel" autocomplete="username" placeholder="Số điện thoại" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
+              <input id="loginPass" type="password" autocomplete="current-password" placeholder="Mật khẩu" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
+              <button class="w-full bg-slate-900 text-white font-semibold py-2.5 rounded-xl text-sm">Đăng nhập</button>
+            </form>
+            ${!hasFirebase ? `<p class="text-[11px] text-slate-400 mt-3 text-center">Chưa cấu hình Firebase — dữ liệu chỉ lưu trên máy này.</p>` : ''}
+            ${hasFirebase && !authReady ? `<p class="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-2.5 mt-3 leading-relaxed">
+              Không bật được <b>Firebase Auth</b> (API key <code>AIzaSyDK…</code> đã hết hiệu lực) nên app đang kiểm tra mật khẩu
+              ngay trên máy — vẫn đăng nhập và dùng bình thường, nhưng chưa có xác thực phía máy chủ.
+              Dữ liệu vẫn đồng bộ realtime bình thường.
+            </p>` : ''}
+          </div>
+        `;
+        return;
+      }
+
+      const bodyHtml = (TAB_BODIES[state.activeTab] || bodyForPos)(viewU);
+
+      let modalHtml = '';
+      if (state.modalOrderItem) {
+        const dish = state.menu.find(d => d.id === state.modalOrderItem.dishId);
+        if (dish) {
+          modalHtml = `
+            <div class="fixed inset-0 bg-black/50 flex items-end justify-center z-50" onclick="if(event.target===this)posActions.closeModal()">
+              <div class="bg-white w-full max-w-xl rounded-t-3xl p-4 space-y-3">
+                <div class="flex justify-between items-center">
+                  <div class="font-bold text-base">${esc(dish.name)}</div>
+                  <button onclick="posActions.closeModal()" class="text-slate-400 font-bold px-2">✕</button>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  ${state.toppings.map(t => {
+                    const active = state.modalOrderItem.selectedToppings.includes(t.id);
+                    return `<button onclick="posActions.toggleTopping('${esc(t.id)}')" class="px-3 py-1.5 rounded-xl text-xs border ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50'}">${esc(t.name)} +${fmt(t.price)}</button>`;
+                  }).join('')}
+                </div>
+                <div class="flex items-center justify-between pt-2">
+                  <div class="flex items-center gap-3">
+                    <button onclick="posActions.stepQty(-1)" class="w-10 h-10 rounded-full border font-bold text-lg">−</button>
+                    <span class="font-bold w-6 text-center">${state.modalOrderItem.qty}</span>
+                    <button onclick="posActions.stepQty(1)" class="w-10 h-10 rounded-full border font-bold text-lg">+</button>
+                  </div>
+                  <button onclick="posActions.addModalItemToCart()" class="bg-slate-900 text-white font-bold px-5 py-2.5 rounded-xl text-sm">Thêm vào bill</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+      }
+
+      // Danh sách đầy đủ các phiếu (khi đông khách)
+      let ticketListHtml = '';
+      if (state.ticketListOpen) {
+        ticketListHtml = `
+          <div class="fixed inset-0 bg-black/50 z-[65] flex items-end justify-center" onclick="if(event.target===this)posActions.closeTicketList()">
+            <div class="bg-white w-full max-w-xl rounded-t-3xl p-4 flex flex-col" style="max-height: 82vh">
+              <div class="flex justify-between items-center mb-2">
+                <div class="font-bold text-sm">${state.tickets.length} phiếu đang mở</div>
+                <button onclick="posActions.closeTicketList()" class="text-slate-400 font-bold px-2">✕</button>
+              </div>
+              <div class="overflow-y-auto space-y-1.5 flex-1">
+                ${state.tickets.map((t, i) => {
+                  const active = t.id === state.activeTicketId;
+                  const mon = t.items.length
+                    ? t.items.map(it => it.qty + 'x ' + it.name).join(', ')
+                    : 'Chưa có món';
+                  return `
+                    <button onclick="posActions.selectTicket('${esc(t.id)}')"
+                      class="w-full text-left rounded-xl border px-3 py-2 flex justify-between items-center gap-2 ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-800 border-slate-200'}">
+                      <div class="min-w-0">
+                        <div class="text-xs font-bold truncate">${i + 1}. ${esc(ticketLabel(t))}</div>
+                        <div class="text-[11px] truncate ${active ? 'text-slate-300' : 'text-slate-500'}">${esc(mon)}</div>
+                      </div>
+                      <div class="text-xs font-bold shrink-0">${fmt(ticketTotal(t))}</div>
+                    </button>`;
+                }).join('')}
+              </div>
+              <button onclick="posActions.newTicket();posActions.closeTicketList()" class="mt-3 w-full bg-slate-900 text-white font-bold py-2.5 rounded-xl text-sm">+ Phiếu mới</button>
+            </div>
+          </div>`;
+      }
+
+      // Sửa SĐT / mật khẩu của một tài khoản (chỉ admin)
+      let editUserHtml = '';
+      if (state.editUser) {
+        editUserHtml = `
+          <div class="fixed inset-0 bg-black/60 flex items-center justify-center z-[68] p-5">
+            <form onsubmit="posActions.saveUserCredentials(event)" class="bg-white rounded-2xl p-4 w-full max-w-sm space-y-3 shadow-2xl">
+              <div class="flex justify-between items-center">
+                <div class="font-bold text-sm">Sửa tài khoản</div>
+                <button type="button" onclick="posActions.closeUserEdit()" class="text-slate-400 font-bold px-2">✕</button>
+              </div>
+              <div class="text-xs text-slate-500">${esc(state.editUser.name)} · ${esc(state.editUser.role)}</div>
+
+              <label class="block text-[11px] text-slate-500">SĐT đăng nhập
+                <input id="editPhone" value="${esc(state.editUser.phone)}" inputmode="tel" autocomplete="off"
+                  class="w-full border rounded-xl px-3 py-2.5 mt-1" />
+              </label>
+              <label class="block text-[11px] text-slate-500">Mật khẩu mới
+                <input id="editPass" type="password" autocomplete="new-password" placeholder="Để trống = giữ nguyên"
+                  class="w-full border rounded-xl px-3 py-2.5 mt-1" />
+              </label>
+
+              <div class="border-t pt-3">
+                <label class="block text-[11px] font-semibold text-slate-600">Mật khẩu của bạn (bắt buộc)
+                  <input id="editOwnerPass" type="password" autocomplete="current-password"
+                    class="w-full border rounded-xl px-3 py-2.5 mt-1" />
+                </label>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" onclick="posActions.closeUserEdit()" class="py-2.5 rounded-xl border text-xs font-bold text-slate-600">Huỷ</button>
+                <button type="submit" class="py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold">Lưu</button>
+              </div>
+            </form>
+          </div>`;
+      }
+
+      // Hộp thoại hỏi lại mật khẩu trước thao tác nguy hiểm
+      let passPromptHtml = '';
+      if (state.passPrompt) {
+        passPromptHtml = `
+          <div class="fixed inset-0 bg-black/60 flex items-center justify-center z-[70] p-5">
+            <form onsubmit="posActions.submitPassPrompt(event)" class="bg-white rounded-2xl p-4 w-full max-w-sm space-y-3 shadow-2xl">
+              <div class="font-bold text-sm">Xác nhận lại mật khẩu</div>
+              <div class="text-xs text-slate-500">${esc(state.passPrompt.label)}</div>
+              <input id="reauthPass" type="password" maxlength="64" autocomplete="current-password" enterkeyhint="done"
+                placeholder="Mật khẩu của bạn" class="w-full border rounded-xl px-3 py-2.5" />
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" onclick="posActions.cancelPassPrompt()" class="py-2.5 rounded-xl border text-xs font-bold text-slate-600">Huỷ</button>
+                <button type="submit" class="py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold">Xác nhận</button>
+              </div>
+            </form>
+          </div>`;
+      }
+
+      // Giữ focus + vị trí con trỏ khi re-render (trước đây gõ tới đâu mất focus tới đó).
+      const active = document.activeElement;
+      const focusId = active && active.id ? active.id : null;
+      let selStart = null;
+      try { if (active && typeof active.selectionStart === 'number') selStart = active.selectionStart; } catch {}
+      const main = root.querySelector('main');
+      const scrollTop = main ? main.scrollTop : 0;
+
+      root.innerHTML = `
+        <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b px-4 py-2.5 flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs font-extrabold text-slate-900 truncate">${esc(u.name)}</span>
+              ${syncBadge}
+            </div>
+            ${effectiveRole() === 'admin' ? `
+              <select onchange="posActions.setCart(this.value)" class="text-[11px] text-slate-600 bg-slate-100 rounded px-1.5 py-0.5 mt-0.5 max-w-[70vw]">
+                <option value="all" ${state.selectedCartId === 'all' ? 'selected' : ''}>Tất cả xe</option>
+                ${state.carts.map(c => `<option value="${esc(c.id)}" ${state.selectedCartId === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+              </select>
+            ` : `<div class="text-[11px] text-slate-400 truncate">${esc(state.carts.find(c => c.id === u.cartId)?.name || '')}</div>`}
+          </div>
+          <button onclick="posActions.logout()" class="text-xs font-semibold text-rose-600 bg-rose-50 px-2.5 py-1.5 rounded-lg shrink-0">Thoát</button>
+        </header>
+        ${previewing ? `
+          <div class="bg-amber-100 border-b border-amber-300 px-4 py-2 flex items-center justify-between gap-2">
+            <div class="text-[11px] font-bold text-amber-900">
+              Đang xem với quyền ${esc(String(effectiveRole()).toUpperCase())} — chỉ xem, không thao tác được
+            </div>
+            <button onclick="posActions.previewAs(null)" class="text-[11px] font-bold text-amber-900 underline shrink-0">Thoát</button>
+          </div>
+        ` : ''}
+        <main class="p-3.5 flex-1">${bodyHtml}</main>
+        <nav class="fixed bottom-0 left-0 right-0 max-w-xl mx-auto bg-white border-t grid text-[11px] font-semibold z-20" style="grid-template-columns: repeat(${tabs.length || 1}, minmax(0, 1fr)); padding-bottom: env(safe-area-inset-bottom, 0px)">
+          ${tabs.map((k) => `<button onclick="posActions.setTab('${k}')" class="py-2.5 ${state.activeTab === k ? 'text-blue-600 bg-blue-50/60' : 'text-slate-500'}">${TABS[k].label}</button>`).join('')}
+        </nav>
+        ${modalHtml}
+        ${ticketListHtml}
+        ${editUserHtml}
+        ${passPromptHtml}
+      `;
+
+      if (focusId) {
+        const el = document.getElementById(focusId);
+        if (el) {
+          el.focus({ preventScroll: true });
+          try {
+            if (selStart !== null && typeof el.setSelectionRange === 'function') {
+              el.setSelectionRange(selStart, selStart);
+            }
+          } catch {}
+        }
+      }
+      // (Dải phiếu không còn cuộn bên trong nên không cần scrollIntoView)
+      if (state.passPrompt) {
+        const el = document.getElementById('reauthPass');
+        if (el) el.focus({ preventScroll: true });
+      }
+      const main2 = root.querySelector('main');
+      if (main2 && scrollTop) main2.scrollTop = scrollTop;
+    }
+
+/* ==================================================================
+   10-tab-ban-hang.js
+   tab bán hàng — Mở món, dải phiếu, bill đang chọn, nút thanh toán.
+   ================================================================== */
+    function bodyForPos(u) {
+        const t = getActiveTicket() || ensureTicket();
+        const idx = state.tickets.findIndex(x => x.id === t.id);
+        return `
+          ${securityBanner(u)}
+          ${seedBanner()}
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+
+          <div class="text-[11px] font-semibold text-slate-500 mb-1">
+            ${state.tickets.length} phiếu đang mở — chạm phiếu để chuyển sang khách khác
+          </div>
+          <div class="flex gap-1.5 mb-3 items-start">
+            <div id="ticketStrip" class="flex flex-wrap gap-1.5 flex-1 min-w-0">${ticketStripHtml()}</div>
+            <button onclick="posActions.newTicket()" aria-label="Thêm phiếu mới"
+              class="shrink-0 self-stretch rounded-xl border border-dashed border-slate-300 px-2 text-[11px] font-bold text-slate-500 whitespace-nowrap">
+              + Phiếu
+            </button>
+          </div>
+
+          <input id="posSearch" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false"
+            value="${esc(state.searchQuery)}" oninput="posActions.setSearch(this.value)"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"
+            placeholder="Gõ tên món để tìm nhanh..." class="w-full border bg-white rounded-xl px-3.5 py-2.5 mb-3" />
+
+          <div id="menuGrid" class="grid grid-cols-2 gap-2.5 mb-4">
+            ${menuGridHtml()}
+          </div>
+
+          <div class="bg-white border rounded-2xl p-3.5 space-y-3">
+            <div class="flex justify-between items-center">
+              <div class="font-bold text-sm flex items-center gap-2">
+                <span>Phiếu ${idx + 1}</span>
+                <span id="billQty" class="text-xs font-normal text-slate-500">${ticketQty(t)} ly</span>
+              </div>
+              <div class="flex items-center gap-3">
+                ${t.items.length ? `<button onclick="posActions.clearBill()" class="text-xs text-slate-500">Xoá món</button>` : ''}
+                ${state.tickets.length > 1 ? `<button onclick="posActions.deleteTicket('${esc(t.id)}')" class="text-xs text-rose-600">Xoá phiếu</button>` : ''}
+              </div>
+            </div>
+
+            <label class="block">
+              <span class="text-[11px] font-semibold text-slate-500">Ghi chú cho khách — số xe / đặc điểm để đưa đúng món</span>
+              <input id="ticketNote" type="text" maxlength="60" enterkeyhint="done" autocomplete="off" spellcheck="false"
+                value="${esc(t.note)}" oninput="posActions.setTicketNote(this.value)"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"
+                placeholder="VD: xe 43, áo vàng, ít đá..." class="w-full border rounded-xl px-3 py-2.5 mt-1 font-semibold" />
+            </label>
+
+            ${t.items.map(it => `
+              <div class="flex justify-between items-center text-xs border-b pb-2 gap-2">
+                <div class="min-w-0">
+                  <div class="font-semibold truncate">${esc(it.name)}</div>
+                  ${(it.toppingNames || []).length ? `<div class="text-slate-400 truncate">+ ${esc(it.toppingNames.join(', '))}</div>` : ''}
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button onclick="posActions.stepBillQty('${esc(it.uid)}',-1)" class="w-7 h-7 rounded-full border font-bold leading-none">−</button>
+                  <span class="w-6 text-center font-bold">${it.qty}</span>
+                  <button onclick="posActions.stepBillQty('${esc(it.uid)}',1)" class="w-7 h-7 rounded-full border font-bold leading-none">+</button>
+                  <span class="font-bold w-16 text-right">${fmt(it.unitPrice * it.qty)}</span>
+                  <button onclick="posActions.removeBillItem('${esc(it.uid)}')" class="text-rose-500 px-1">✕</button>
+                </div>
+              </div>
+            `).join('') || `<div class="text-xs text-slate-400 py-1">Chạm món ở trên để thêm vào phiếu này</div>`}
+
+            ${can('pos.discount') ? `
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="text-[11px] text-slate-500">Giảm giá (đ)</label>
+                <input id="posDiscount" type="text" inputmode="numeric" autocomplete="off" value="${esc(t.discount || '')}"
+                  oninput="posActions.setDiscount(this.value)" placeholder="0" class="w-full border rounded-lg px-2.5 py-2" />
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">Tăng giá (đ)</label>
+                <input id="posSurcharge" type="text" inputmode="numeric" autocomplete="off" value="${esc(t.surcharge || '')}"
+                  oninput="posActions.setSurcharge(this.value)" placeholder="0" class="w-full border rounded-lg px-2.5 py-2" />
+              </div>
+            </div>
+            <input id="billPriceNote" type="text" maxlength="80" autocomplete="off" value="${esc(t.priceNote || '')}"
+              oninput="posActions.setPriceNote(this.value)" placeholder="Lý do giảm/tăng giá..."
+              class="w-full border rounded-lg px-2.5 py-2" />
+            ` : `<div class="text-[11px] text-slate-400">Nhân viên không được tự giảm giá — nhờ quản lý nếu cần.</div>`}
+
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="posActions.setPayment('cash')" class="py-2.5 rounded-xl text-xs font-bold border ${state.paymentMethod === 'cash' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white'}">Tiền mặt</button>
+              <button onclick="posActions.setPayment('transfer')" class="py-2.5 rounded-xl text-xs font-bold border ${state.paymentMethod === 'transfer' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white'}">Chuyển khoản</button>
+            </div>
+            <button id="payBtn" onclick="posActions.checkoutOrder()" class="w-full bg-slate-900 text-white font-extrabold py-3 rounded-xl text-sm">Thanh toán ${fmt(ticketTotal(t))}</button>
+          </div>
+        `;
+    }
+
+/* ==================================================================
+   11-tab-don-hang.js
+   tab đơn & hủy — Danh sách đơn, nút xoá đơn, nhật ký hủy (admin).
+   ================================================================== */
+    function bodyForOrders(u) {
+        const visibleOrders = state.orders.filter(o =>
+          u.role === 'admin'
+            ? (state.selectedCartId === 'all' || o.cartId === state.selectedCartId)
+            : o.cartId === u.cartId
+        );
+        return `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <div class="space-y-2 mb-4">
+            ${visibleOrders.map(o => `
+              <div class="bg-white border rounded-xl p-3 text-xs ${o.deleted ? 'opacity-50' : ''}">
+                <div class="flex justify-between font-bold ${o.deleted ? 'line-through' : ''}">
+                  <span>${esc(o.id)} • ${o.paymentMethod === 'cash' ? 'Tiền mặt' : 'CK'}</span>
+                  <span>${fmt(o.finalTotal)}</span>
+                </div>
+                <div class="text-slate-500 mt-0.5">${esc((o.items || []).map(i => `${i.qty}x ${i.name}`).join(', '))}</div>
+                ${o.note ? `<div class="mt-1 inline-block bg-amber-50 text-amber-900 border border-amber-200 rounded px-1.5 py-0.5 text-[11px] font-bold">${esc(o.note)}</div>` : ''}
+                <div class="flex justify-between items-center mt-1.5">
+                  <span class="text-slate-400">${esc(o.staffName)} • ${esc(localTimeStr(o.createdAt))}</span>
+                  ${(!o.deleted && can('orders.delete')) ? `<button onclick="posActions.deleteOrder('${esc(o.id)}')" class="text-rose-600 font-semibold">Xóa món</button>` : ''}
+                </div>
+                ${o.deleted ? `<div class="text-[11px] text-rose-500 mt-1">Đã hủy bởi ${esc(o.deletedBy || '?')}: “${esc(o.deletedReason || '')}”</div>` : ''}
+              </div>
+            `).join('') || `<div class="text-xs text-slate-400">Chưa có đơn nào</div>`}
+          </div>
+          ${u.role === 'admin' ? `
+            <div class="bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div class="font-bold text-xs text-rose-800 mb-1.5">Nhật ký hủy đơn (${state.deletedLogs.length})</div>
+              ${state.deletedLogs.map(l => `
+                <div class="text-xs text-rose-900 border-b border-rose-100 py-1">
+                  <b>${esc(l.orderId)}</b> (${fmt(l.amount)}) — ${esc(l.deletedBy)}: “${esc(l.reason)}”
+                </div>
+              `).join('') || `<div class="text-xs text-rose-600">Chưa có</div>`}
+            </div>
+          ` : ''}
+        `;
+    }
+
+/* ==================================================================
+   12-tab-chot-ca.js
+   tab chốt ca — Nhập tiền mặt / chuyển khoản thực tế, so với lý thuyết.
+   ================================================================== */
+    function bodyForShift(u) {
+        const cartId = u.role === 'admin'
+          ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId)
+          : u.cartId;
+        const s = getTodaySummaryByCart(cartId);
+        const lastShift = state.shiftClosings[0];
+        return `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <form onsubmit="posActions.submitShiftClosing(event)" class="bg-white border rounded-2xl p-4 space-y-3 mb-4">
+            <div class="font-bold text-sm">Kết bill & Chốt ca hôm nay</div>
+            <div class="text-xs text-slate-500">Lý thuyết: Tiền mặt <b>${fmt(s.cashTotal)}</b> • CK <b>${fmt(s.transferTotal)}</b></div>
+            <label class="block text-[11px] text-slate-500">Tiền mặt thực tế
+              <input id="actualCash" type="number" inputmode="numeric" value="${s.cashTotal}" class="w-full border rounded-xl px-3 py-2 text-sm mt-1" required />
+            </label>
+            <label class="block text-[11px] text-slate-500">Chuyển khoản thực tế
+              <input id="actualTransfer" type="number" inputmode="numeric" value="${s.transferTotal}" class="w-full border rounded-xl px-3 py-2 text-sm mt-1" required />
+            </label>
+            <button class="w-full bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm">Xác nhận chốt ca</button>
+          </form>
+          ${lastShift ? `
+            <div class="bg-white border rounded-xl p-3 text-xs">
+              <div class="font-bold">Chốt ca gần nhất (${esc(lastShift.staffName)} • ${esc(localTimeStr(lastShift.at))})</div>
+              <div class="mt-1">Tiền mặt: thực ${fmt(lastShift.actualCash)} / lý thuyết ${fmt(lastShift.expectedCash)} →
+                <b class="${lastShift.cashDiff < 0 ? 'text-rose-600' : lastShift.cashDiff > 0 ? 'text-amber-600' : 'text-emerald-600'}">
+                  ${lastShift.cashDiff < 0 ? 'Âm két ' : lastShift.cashDiff > 0 ? 'Dư ' : 'Khớp '}${fmt(Math.abs(lastShift.cashDiff))}
+                </b>
+              </div>
+            </div>
+          ` : ''}
+        `;
+    }
+
+/* ==================================================================
+   13-tab-kho.js
+   tab kho — Tồn kho tổng và từng xe, giao nguyên liệu, nhập kho (admin).
+   ================================================================== */
+    function bodyForStock(u) {
+        return `
+          <div class="bg-white border rounded-2xl p-3.5 mb-3 space-y-2 text-xs">
+            <div class="font-bold text-sm">Tồn kho tổng & Từng xe</div>
+            ${state.materials.map(m => `
+              <div class="border-b pb-2">
+                <div class="flex justify-between font-semibold">
+                  <span>${esc(m.name)}</span><span>Tổng: ${Math.round(m.mainStock)} ${esc(m.unit)}</span>
+                </div>
+                <div class="flex flex-wrap gap-3 text-slate-500 mt-0.5">
+                  ${state.carts.map(c => `<span>${esc(String(c.name).split('—')[0].trim())}: <b>${Math.round((m.cartStock && m.cartStock[c.id]) || 0)}</b> ${esc(m.unit)}</span>`).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          ${u.role === 'admin' ? `
+            <form onsubmit="posActions.transferStock(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+              <div class="font-bold text-sm">Giao nguyên liệu ra xe</div>
+              <select id="trMatId" class="w-full border rounded-xl px-3 py-2 text-xs">${state.materials.map(m => `<option value="${esc(m.id)}">${esc(m.name)} (${Math.round(m.mainStock)})</option>`).join('')}</select>
+              <div class="grid grid-cols-2 gap-2">
+                <select id="trCartId" class="border rounded-xl px-3 py-2 text-xs">${state.carts.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
+                <input id="trQty" type="number" inputmode="numeric" placeholder="Số lượng" class="border rounded-xl px-3 py-2 text-xs" required />
+              </div>
+              <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Giao cho xe</button>
+            </form>
+            <form onsubmit="posActions.addMaterial(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
+              <div class="font-bold text-sm">Nhập mua nguyên liệu</div>
+              <input id="matName" placeholder="Tên nguyên liệu" class="w-full border rounded-xl px-3 py-2 text-xs" required />
+              <div class="grid grid-cols-3 gap-2">
+                <input id="matUnit" placeholder="g/ml" class="border rounded-xl px-2 py-2 text-xs" required />
+                <input id="matQty" type="number" inputmode="numeric" placeholder="Tổng SL" class="border rounded-xl px-2 py-2 text-xs" required />
+                <input id="matTotalPrice" type="number" inputmode="numeric" placeholder="Tổng tiền" class="border rounded-xl px-2 py-2 text-xs" required />
+              </div>
+              <input id="matEl" placeholder="Mã nguyên liệu (trống = tự tạo)" class="w-full border rounded-xl px-3 py-2 text-xs" />
+              <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Lưu kho tổng</button>
+            </form>
+          ` : ''}
+        `;
+    }
+
+/* ==================================================================
+   14-tab-quan-ly-xe.js
+   tab quản lý xe — Dành cho manager: xe mình, nhân viên, ghi chi phí.
+   ================================================================== */
+    function bodyForManage(u) {
+        // Manager bị gán 1 xe; admin xem thử thì chưa có xe -> lấy xe đầu tiên để xem được
+        const cartId = (u.cartId && u.cartId !== 'all') ? u.cartId : (state.carts[0]?.id || 'cart-1');
+        const cart = state.carts.find(c => c.id === cartId);
+        const s = getTodaySummaryByCart(cartId);
+        const people = state.users.filter(x => x.cartId === cartId);
+
+        return `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+
+          <div class="bg-white border rounded-2xl p-3.5 mb-3">
+            <div class="text-[11px] font-semibold text-slate-500 uppercase">Xe bạn quản lý</div>
+            <div class="font-bold text-sm mt-0.5">${esc(cart?.name || 'Chưa gán xe')}</div>
+            <div class="grid grid-cols-3 gap-2 mt-2 text-xs">
+              <div class="bg-slate-50 rounded-xl p-2">Đơn hôm nay<br><b>${s.orderCount}</b></div>
+              <div class="bg-slate-50 rounded-xl p-2">Số ly<br><b>${s.totalCups}</b></div>
+              <div class="bg-teal-50 rounded-xl p-2">Lãi gộp<br><b>${fmt(s.grossProfit)}</b></div>
+            </div>
+          </div>
+
+          <div class="bg-white border rounded-2xl p-3.5 mb-3">
+            <div class="font-bold text-sm mb-1.5">Nhân viên của xe (${people.length})</div>
+            ${people.map(x => `
+              <div class="flex justify-between text-xs border-b py-1.5">
+                <span class="font-semibold">${esc(x.name)}</span>
+                <span class="text-slate-400">${esc(x.role)}${x.phone ? ' • ' + esc(x.phone) : ''}</span>
+              </div>
+            `).join('') || '<div class="text-xs text-slate-400">Chưa có nhân viên nào được gán</div>'}
+          </div>
+
+          <form onsubmit="posActions.addExpense(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="font-bold text-sm">Ghi chi phí cho xe</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input id="expTitle" placeholder="VD: Tiền đá" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="expAmount" type="number" inputmode="numeric" placeholder="Số tiền" class="border rounded-xl px-3 py-2 text-xs" required />
+            </div>
+            <button class="w-full bg-amber-600 text-white font-bold py-2 rounded-xl text-xs">Ghi chi phí</button>
+          </form>
+
+          <div class="bg-slate-50 border rounded-2xl p-3.5 text-[11px] text-slate-500 leading-relaxed">
+            Việc thêm món, sửa giá, quản lý tài khoản và chuyển kho giữa các xe chỉ <b>admin</b> làm được.
+            Cần thay đổi thì báo chủ quán.
+          </div>
+        `;
+    }
+
+/* ==================================================================
+   15-tab-quan-tri.js
+   tab quản trị — Tài khoản, báo cáo khoảng ngày, thêm món, thêm nhân viên.
+   ================================================================== */
+    function bodyForAdmin(u) {
+        const fromDate = state.fromDate || todayISO();
+        const toDate = state.toDate || todayISO();
+        const rangeOrders = state.orders.filter(o => {
+          const d = localDateStr(new Date(o.createdAt || 0));
+          const okCart = state.selectedCartId === 'all' || o.cartId === state.selectedCartId;
+          return !o.deleted && okCart && d >= fromDate && d <= toDate;
+        });
+        const rev = rangeOrders.reduce((s, o) => s + (Number(o.finalTotal) || 0), 0);
+        const cost = rangeOrders.reduce((s, o) => s + (Number(o.totalCost) || 0), 0);
+        const expTotal = state.expenses
+          .filter(e => e.date >= fromDate && e.date <= toDate)
+          .reduce((s, e) => s + (Number(e.amount) || 0), 0);
+        const gross = rev - cost;
+        const net = gross - expTotal;
+
+        return `
+          ${securityBanner(u)}
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+
+          <div class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="flex justify-between items-center">
+              <div class="font-bold text-sm">Tài khoản (${state.users.length})</div>
+              <span class="text-[10px] px-2 py-0.5 rounded-full ${hasFirebase && authReady ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'} font-bold">
+                ${hasFirebase && authReady ? 'Firebase Auth' : 'Dự phòng cục bộ'}
+              </span>
+            </div>
+            <div class="text-[11px] text-slate-400">
+              Đổi quyền hoặc xoá tài khoản đều phải nhập lại mật khẩu của bạn.
+            </div>
+            ${state.users.map(x => `
+              <div class="flex items-center justify-between gap-2 border-b pb-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold truncate">
+                    ${esc(x.name)}
+                    ${x.id === state.currentUserId ? '<span class="text-[10px] text-blue-600">(bạn)</span>' : ''}
+                  </div>
+                  <div class="text-[11px] text-slate-400 truncate">
+                    ${esc(x.phone)} • ${esc(state.carts.find(c => c.id === x.cartId)?.name || 'Tất cả xe')}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <select onchange="posActions.changeUserRole('${esc(x.id)}', this.value)" class="text-[11px] border rounded-lg px-1 py-1">
+                    ${['admin', 'manager', 'staff'].map(r => `<option value="${r}" ${x.role === r ? 'selected' : ''}>${r}</option>`).join('')}
+                  </select>
+                  <button onclick="posActions.openUserEdit('${esc(x.id)}')" class="text-blue-600 text-[11px] font-semibold px-1">Sửa</button>
+                  ${x.id !== state.currentUserId ? `<button onclick="posActions.removeUser('${esc(x.id)}')" class="text-rose-600 text-[11px] font-semibold px-1">Xoá</button>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          <div class="bg-white border rounded-2xl p-3.5 mb-3">
+            <div class="font-bold text-sm">Kiểm tra nhanh giao diện</div>
+            <div class="text-[11px] text-slate-400 mt-0.5 mb-2">
+              Xem app dưới quyền của vai trò khác để kiểm tra. Chỉ xem — mọi thao tác ghi đều bị chặn.
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="posActions.previewAs('manager')" class="py-2.5 rounded-xl border text-xs font-bold text-slate-700">Xem như Manager</button>
+              <button onclick="posActions.previewAs('staff')" class="py-2.5 rounded-xl border text-xs font-bold text-slate-700">Xem như Staff</button>
+            </div>
+          </div>
+          <div class="bg-white border rounded-2xl p-3.5 space-y-2.5 mb-3">
+            <div class="font-bold text-sm">Báo cáo khoảng ngày</div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <input id="fromDate" type="date" value="${esc(fromDate)}" onchange="posActions.setDate('from', this.value)" class="border rounded-lg px-2 py-1.5" />
+              <input id="toDate" type="date" value="${esc(toDate)}" onchange="posActions.setDate('to', this.value)" class="border rounded-lg px-2 py-1.5" />
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <div class="bg-slate-50 p-2.5 rounded-xl">Doanh thu: <b>${fmt(rev)}</b></div>
+              <div class="bg-slate-50 p-2.5 rounded-xl">Giá cost: <b>${fmt(cost)}</b></div>
+              <div class="bg-emerald-50 p-2.5 rounded-xl">Lãi gộp: <b>${fmt(gross)}</b></div>
+              <div class="bg-indigo-50 p-2.5 rounded-xl">Lãi ròng: <b>${fmt(net)}</b></div>
+            </div>
+            <div class="text-[11px] text-slate-400">${rangeOrders.length} đơn • chi phí vận hành ${fmt(expTotal)}</div>
+          </div>
+          <form onsubmit="posActions.addExpense(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="font-bold text-sm">Thêm chi phí vận hành</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input id="expTitle" placeholder="VD: Tiền đá" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="expAmount" type="number" inputmode="numeric" placeholder="Số tiền" class="border rounded-xl px-3 py-2 text-xs" required />
+            </div>
+            <button class="w-full bg-amber-600 text-white font-bold py-2 rounded-xl text-xs">Ghi chi phí</button>
+          </form>
+          <form onsubmit="posActions.addDish(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="font-bold text-sm">Thêm món Menu</div>
+            <input id="dishName" placeholder="Tên món" class="w-full border rounded-xl px-3 py-2 text-xs" required />
+            <div class="grid grid-cols-2 gap-2">
+              <input id="dishPrice" type="number" inputmode="numeric" placeholder="Giá bán" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="dishCost" type="number" inputmode="numeric" placeholder="Cost (trống=tự tính)" class="border rounded-xl px-3 py-2 text-xs" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <select id="dishMatId" class="border rounded-xl px-2 py-2 text-xs">${state.materials.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')}</select>
+              <input id="dishMatQty" type="number" inputmode="numeric" placeholder="Định lượng/ly" class="border rounded-xl px-3 py-2 text-xs" />
+            </div>
+            <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Thêm món</button>
+          </form>
+          <form onsubmit="posActions.addStaff(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
+            <div class="font-bold text-sm">Thêm nhân viên / Quản lý</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input id="stName" placeholder="Tên" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="stPhone" placeholder="SĐT" inputmode="tel" class="border rounded-xl px-3 py-2 text-xs" required />
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <input id="stPass" type="password" placeholder="Mật khẩu" class="border rounded-xl px-2 py-2 text-xs" required />
+              <select id="stRole" class="border rounded-xl px-2 py-2 text-xs"><option value="staff">Nhân viên</option><option value="manager">Quản lý</option><option value="admin">Admin</option></select>
+              <select id="stCart" class="border rounded-xl px-2 py-2 text-xs">${state.carts.map(c => `<option value="${esc(c.id)}">${esc(String(c.name).split('—')[0].trim())}</option>`).join('')}</select>
+            </div>
+            <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Tạo tài khoản</button>
+          </form>
+        `;
+    }
+
+/* ==================================================================
+   20-actions-ban-hang.js
+   actions — bán hàng — Đăng nhập, chuyển tab, chọn món, phiếu, giảm giá, thanh toán.
+   ================================================================== */
+
+/* ==================================================================
+   10-actions.js
+   posActions: mọi thao tác người dùng gọi từ giao diện.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    let isPaying = false;
+
+    /* Các file 20/21/22 cùng gắn method vào object này */
+    const posActions = {};
+
+    Object.assign(posActions, {
       loginQuick(userId) {
+        if (!DEMO) return toast('Chế độ demo đã tắt', 'error');
         const u = state.users.find(x => x.id === userId);
         if (!u) return;
-        state.currentUser = u;
-        state.selectedCartId = u.role === 'admin' ? 'all' : u.cartId;
-        state.activeTab = 'pos';
-        saveLocal();
-        render();
+        enterSession(u);
       },
-      loginForm(e) {
+
+      async loginForm(e) {
         e.preventDefault();
-        const phone = document.getElementById('loginPhone').value.trim();
-        const pass = document.getElementById('loginPass').value.trim();
-        const u = state.users.find(x => x.phone === phone && x.password === pass);
-        if (!u) return alert('Sai SĐT hoặc mật khẩu!');
-        state.currentUser = u;
-        state.selectedCartId = u.role === 'admin' ? 'all' : u.cartId;
-        state.activeTab = 'pos';
-        saveLocal();
-        render();
+        const raw = document.getElementById('loginPhone').value.trim();
+        const pass = document.getElementById('loginPass').value;
+
+        // 1) Có Firebase Auth: mật khẩu được kiểm tra ở máy chủ, không đọc hash trong DB.
+        if (hasFirebase && authReady) {
+          try {
+            const mod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
+            const email = raw.includes('@') ? raw : loginEmailOf({ phone: raw });
+            await mod.signInWithEmailAndPassword(mod.getAuth(app), email, pass);
+            const uid = mod.getAuth(app).currentUser?.uid;
+            const rec = state.users.find(u => u.id === uid)
+              || state.users.find(u => String(u.phone) === raw || (u.email && u.email === raw));
+            if (rec) return enterSession(rec);
+            await mod.signOut(mod.getAuth(app));
+            return toast('Tài khoản này chưa được cấp quyền trong hệ thống', 'error');
+          } catch (err) {
+            console.warn('[POS] Auth login lỗi:', err && (err.code || err.message));
+            // rơi xuống kiểm tra cục bộ (chế độ dự phòng)
+          }
+        }
+
+        // 2) Chế độ dự phòng cục bộ
+        const u = state.users.find(x => String(x.phone) === raw || (x.email && x.email === raw));
+        if (!u || !(await verifyPass(pass, u))) {
+          toast('Sai số điện thoại hoặc mật khẩu!', 'error');
+          return;
+        }
+        enterSession(u);
       },
-      logout() {
+
+      async logout() {
+        state.currentUserId = null;
         state.currentUser = null;
+        state.activeTab = 'pos';
+        state.passPrompt = null;
+        state.modalOrderItem = null;
+        state.previewRole = null;
+        state.editUser = null;
         saveLocal();
-        render();
+        if (hasFirebase && authReady) {
+          try {
+            const mod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
+            await mod.signOut(mod.getAuth(app));
+          } catch (e) { console.warn('[POS] signOut lỗi:', e && e.message); }
+        }
+        scheduleRender();
       },
+
       setTab(tab) {
+        // Dùng vai trò ĐANG CÓ HIỆU LỰC (khi admin xem thử manager thì phải vào được tab Quản lý xe)
+        const role = effectiveRole();
+        const tabs = role ? allowedTabs(role) : [];
+        if (!tabs.includes(tab)) {
+          toast('Bạn không có quyền vào mục này', 'error');
+          return;
+        }
         state.activeTab = tab;
-        render();
+        saveLocal();
+        scheduleRender();
       },
+
       setCart(val) {
+        requirePerm('cart.switch');
         state.selectedCartId = val;
         saveLocal();
-        render();
+        scheduleRender();
       },
+      // Gõ tìm kiếm: KHÔNG render lại cả trang (bản cũ mỗi ký tự thay toàn bộ DOM
+      // -> mất focus, bàn phím nhảy, gõ tiếng Việt bị nuốt dấu). Chỉ vẽ lại lưới món.
+
       setSearch(val) {
         state.searchQuery = val;
-        render();
+        renderMenuGrid();
       },
+
+      setDate(which, val) {
+        if (!val) return;
+        if (which === 'from') state.fromDate = val; else state.toDate = val;
+        if (state.fromDate > state.toDate) {
+          if (which === 'from') state.toDate = state.fromDate;
+          else state.fromDate = state.toDate;
+        }
+        saveLocal();
+        scheduleRender();
+      },
+
       openDishModal(dishId) {
         const dish = state.menu.find(d => d.id === dishId);
         if (!dish) return;
         state.modalOrderItem = { dishId, qty: 1, selectedToppings: [] };
-        render();
+        scheduleRender();
       },
+
       closeModal() {
         state.modalOrderItem = null;
-        render();
+        scheduleRender();
       },
+
       toggleTopping(topId) {
         if (!state.modalOrderItem) return;
         const arr = state.modalOrderItem.selectedToppings;
         const idx = arr.indexOf(topId);
         if (idx >= 0) arr.splice(idx, 1);
         else arr.push(topId);
-        render();
+        scheduleRender();
       },
+
       stepQty(delta) {
         if (!state.modalOrderItem) return;
         state.modalOrderItem.qty = Math.max(1, state.modalOrderItem.qty + delta);
-        render();
+        scheduleRender();
       },
+
       addModalItemToCart() {
+        requirePerm('pos.sell');
         const m = state.modalOrderItem;
         if (!m) return;
         const dish = state.menu.find(d => d.id === m.dishId);
-        const tops = (m.selectedToppings || []).map(id => state.toppings.find(t => t.id === id)).filter(Boolean);
-        const unitPrice = dish.price + tops.reduce((s, t) => s + t.price, 0);
-        const unitCost = getDishCost(dish) + tops.reduce((s, t) => s + (t.cost || 0), 0);
+        if (!dish) return;
+        const t = ensureTicket();
+        const tops = (m.selectedToppings || [])
+          .map(id => state.toppings.find(x => x.id === id)).filter(Boolean);
+        const unitPrice = Number(dish.price) + tops.reduce((s, x) => s + Number(x.price || 0), 0);
+        const unitCost = getDishCost(dish) + tops.reduce((s, x) => s + Number(x.cost || 0), 0);
 
-        state.cart.push({
-          uid: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-          dishId: dish.id,
-          name: dish.name,
-          qty: m.qty,
-          unitPrice,
-          unitCost,
-          toppingIds: tops.map(t => t.id),
-          toppingNames: tops.map(t => t.name)
-        });
+        // Cùng món + cùng topping -> cộng dồn số lượng, không tạo dòng trùng
+        const sig = dish.id + '|' + tops.map(x => x.id).sort().join(',');
+        const same = t.items.find(it => it.sig === sig);
+        if (same) {
+          same.qty = Number(same.qty || 1) + Number(m.qty || 1);
+        } else {
+          t.items.push({
+            uid: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+            sig,
+            dishId: dish.id,
+            name: dish.name,
+            qty: m.qty,
+            unitPrice,
+            unitCost,
+            toppingIds: tops.map(x => x.id),
+            toppingNames: tops.map(x => x.name)
+          });
+        }
         state.modalOrderItem = null;
         saveLocal();
-        render();
+        scheduleRender();
       },
-      removeCartItem(idx) {
-        state.cart.splice(idx, 1);
+
+      removeBillItem(uid) {
+        requirePerm('pos.sell');
+        const t = getActiveTicket();
+        if (!t) return;
+        const i = t.items.findIndex(x => x.uid === uid);
+        if (i >= 0) t.items.splice(i, 1);
         saveLocal();
-        render();
+        scheduleRender();
       },
-      clearCart() {
-        state.cart = [];
+
+      stepBillQty(uid, delta) {
+        requirePerm('pos.sell');
+        const t = getActiveTicket();
+        if (!t) return;
+        const it = t.items.find(x => x.uid === uid);
+        if (!it) return;
+        it.qty = Math.max(1, Number(it.qty || 1) + delta);
         saveLocal();
-        render();
+        scheduleRender();
       },
-      setDiscount(v) { state.discount = v; render(); },
-      setSurcharge(v) { state.surcharge = v; render(); },
-      setPriceNote(v) { state.priceNote = v; },
-      setPayment(v) { state.paymentMethod = v; render(); },
+
+      clearBill() {
+        requirePerm('pos.clear');
+        const t = getActiveTicket();
+        if (!t) return;
+        t.items = [];
+        t.discount = 0;
+        t.surcharge = 0;
+        t.priceNote = '';
+        saveLocal();
+        scheduleRender();
+      },
+
+      /* -------------------------- PHIẾU -------------------------- */
+
+      newTicket() {
+        requirePerm('pos.sell');
+        addTicket();
+        state.searchQuery = '';
+        scheduleRender();
+      },
+
+      selectTicket(id) {
+        requirePerm('pos.sell');
+        state.activeTicketId = id;
+        state.ticketListOpen = false;
+        saveLocal();
+        scheduleRender();
+      },
+
+      openTicketList() {
+        requirePerm('pos.sell');
+        state.ticketListOpen = true;
+        scheduleRender();
+      },
+
+      closeTicketList() {
+        state.ticketListOpen = false;
+        scheduleRender();
+      },
+
+      deleteTicket(id) {
+        requirePerm('pos.sell');
+        const t = state.tickets.find(x => x.id === id);
+        if (!t) return;
+        if (t.items.length && !confirm('Xoá phiếu "' + ticketLabel(t) + '" đang có ' + ticketQty(t) + ' ly?')) return;
+        state.tickets = state.tickets.filter(x => x.id !== id);
+        if (state.activeTicketId === id) state.activeTicketId = state.tickets[0]?.id || null;
+        ensureTicket();
+        saveLocal();
+        scheduleRender();
+      },
+
+      // Ghi chú: đang gõ nên KHÔNG render toàn trang, chỉ cập nhật dải phiếu + nút thanh toán
+
+      setTicketNote(val) {
+        requirePerm('pos.sell');
+        const t = getActiveTicket();
+        if (!t) return;
+        t.note = String(val).slice(0, 60);
+        saveLocal();
+        updateTicketStrip();
+        syncPayButton();
+      },
+
+      setDiscount(v) {
+        requirePerm('pos.discount');
+        const t = getActiveTicket();
+        if (!t) return;
+        t.discount = v;
+        saveLocal();
+        updateTicketStrip();
+        syncPayButton();
+      },
+
+      setSurcharge(v) {
+        requirePerm('pos.discount');
+        const t = getActiveTicket();
+        if (!t) return;
+        t.surcharge = v;
+        saveLocal();
+        updateTicketStrip();
+        syncPayButton();
+      },
+
+      setPriceNote(v) {
+        requirePerm('pos.discount');
+        const t = getActiveTicket();
+        if (!t) return;
+        t.priceNote = v;
+        saveLocal();
+      },
+
+      setPayment(v) { state.paymentMethod = v; scheduleRender(); },
+
       async checkoutOrder() {
-        if (!state.cart.length) return alert('Chưa có món trong bill!');
+        requirePerm('pos.sell');
         const u = state.currentUser;
-        const cartId = u.role === 'admin'
-          ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId)
-          : u.cartId;
+        if (!u) return;
+        const t = getActiveTicket();
+        if (!t || !t.items.length) return toast('Phiếu này chưa có món!', 'error');
+        // Chống bấm 2 lần (mạng chậm trên điện thoại rất dễ bấm đúp -> tạo 2 đơn)
+        if (isPaying) return;
+        isPaying = true;
+        try {
+          const label = ticketLabel(t);
+          const cartId = u.role === 'admin'
+            ? (state.selectedCartId === 'all' ? (state.carts[0]?.id || 'cart-1') : state.selectedCartId)
+            : u.cartId;
 
-        const subtotal = state.cart.reduce((s, it) => s + it.unitPrice * it.qty, 0);
-        const totalCost = state.cart.reduce((s, it) => s + it.unitCost * it.qty, 0);
-        const discount = Number(state.discount) || 0;
-        const surcharge = Number(state.surcharge) || 0;
-        const finalTotal = Math.max(0, subtotal - discount + surcharge);
+          const items = structuredClone(t.items);
+          const subtotal = ticketSubtotal(t);
+          const totalCost = items.reduce((s, it) => s + Number(it.unitCost || 0) * Number(it.qty || 1), 0);
+          const discount = Number(t.discount) || 0;
+          const surcharge = Number(t.surcharge) || 0;
+          const finalTotal = Math.max(0, subtotal - discount + surcharge);
 
-        const orderId = 'ORD-' + Date.now().toString().slice(-6);
-        const order = {
-          id: orderId,
-          cartId,
-          staffName: u.name,
-          createdAt: new Date().toISOString(),
-          items: structuredClone(state.cart),
-          subtotal,
-          discount,
-          surcharge,
-          priceNote: state.priceNote || '',
-          finalTotal,
-          totalCost,
-          paymentMethod: state.paymentMethod,
-          deleted: false
-        };
+          const orderId = 'ORD-' + Date.now().toString().slice(-6);
+          const order = {
+            id: orderId,
+            cartId,
+            staffName: u.name,
+            staffUid: u.id,
+            createdAt: new Date().toISOString(),
+            ticketId: t.id,
+            note: String(t.note || '').trim(),
+            items,
+            subtotal, discount, surcharge,
+            priceNote: t.priceNote || '',
+            finalTotal, totalCost,
+            paymentMethod: state.paymentMethod,
+            deleted: false
+          };
 
-        for (const item of state.cart) {
-          const dish = state.menu.find(d => d.id === item.dishId);
-          if (dish) {
-            for (const r of (dish.recipe || [])) {
-              const matIdx = state.materials.findIndex(m => m.id === r.materialId);
-              if (matIdx >= 0) await deductStockSafe(matIdx, cartId, r.qty * item.qty);
+          await applyRecipeStock(items, cartId, 1);
+
+          state.orders.unshift(order);
+          // Bỏ phiếu vừa thanh toán; nếu còn phiếu khác thì chuyển sang phiếu đó
+          state.tickets = state.tickets.filter(x => x.id !== t.id);
+          state.activeTicketId = state.tickets[0]?.id || null;
+          ensureTicket();
+          saveLocal();
+
+          if (writable()) {
+            try {
+              await set(ref(db, 'pos/orders/' + orderId), order);
+              toast('Đã thanh toán phiếu "' + label + '" • ' + fmt(finalTotal), 'ok');
+            } catch (e) {
+              toast('Đã lưu máy nhưng chưa đồng bộ được', 'error');
             }
+          } else {
+            toast('Đã thanh toán phiếu "' + label + '" • ' + fmt(finalTotal), 'ok');
           }
-          for (const tId of (item.toppingIds || [])) {
-            const top = state.toppings.find(t => t.id === tId);
-            if (top) {
-              for (const r of (top.recipe || [])) {
-                const matIdx = state.materials.findIndex(m => m.id === r.materialId);
-                if (matIdx >= 0) await deductStockSafe(matIdx, cartId, r.qty * item.qty);
-              }
-            }
-          }
+          scheduleRender();
+        } finally {
+          isPaying = false;
         }
-
-        state.orders.unshift(order);
-        state.cart = [];
-        state.discount = 0;
-        state.surcharge = 0;
-        state.priceNote = '';
-        saveLocal();
-
-        if (db) {
-          await set(ref(db, `pos/orders/${order.id}`), order);
-        }
-
-        alert('Đã thanh toán & đồng bộ!');
-        render();
       },
+    });
+
+/* ==================================================================
+   21-actions-don-kho.js
+   actions — đơn, kho, ca, chi phí — Huỷ đơn (hoàn kho), chốt ca, giao kho, nhập kho, thêm món, ghi chi phí.
+   ================================================================== */
+
+    Object.assign(posActions, {
       async deleteOrder(orderId) {
+        requirePerm('orders.delete');
         const u = state.currentUser;
-        if (u.role === 'staff') return alert('Nhân viên không có quyền xóa đơn!');
+        if (!u) return;
+        if (u.role === 'staff') return toast('Nhân viên không có quyền xóa đơn!', 'error');
         const reason = prompt('Nhập lý do xóa đơn (bắt buộc):');
-        if (!reason || !reason.trim()) return alert('Cần nhập lý do xóa!');
+        if (!reason || !reason.trim()) return toast('Cần nhập lý do xóa!', 'error');
         const ord = state.orders.find(o => o.id === orderId);
         if (!ord || ord.deleted) return;
+
+        const pass = await askPassword('Nhập mật khẩu của bạn để huỷ đơn ' + ord.id);
+        if (!pass) return;
+        if (!(await verifyCurrentPassword(pass))) return toast('Mật khẩu không đúng', 'error');
+
         ord.deleted = true;
-        state.deletedLogs.unshift({
+        ord.deletedBy = u.name;
+        ord.deletedReason = reason.trim();
+        ord.deletedAt = new Date().toISOString();
+
+        // Hoàn lại nguyên liệu đã trừ khi bán (trước đây bị bỏ qua -> lệch kho).
+        await applyRecipeStock(ord.items || [], ord.cartId, -1);
+
+        const log = {
           id: 'DEL-' + Date.now().toString().slice(-5),
           orderId: ord.id,
           cartId: ord.cartId,
@@ -432,17 +2008,21 @@
           deletedBy: u.name,
           reason: reason.trim(),
           at: new Date().toISOString()
-        });
+        };
+        state.deletedLogs.unshift(log);
         saveLocal();
-        if (db) {
-          await set(ref(db, `pos/orders/${ord.id}/deleted`), true);
-          await set(ref(db, 'pos/deletedLogs'), state.deletedLogs);
-        }
-        render();
+
+        await dbSet('pos/orders/' + ord.id, ord);
+        await dbSet('pos/deletedLogs/' + log.id, log);
+        toast('Đã hủy đơn & hoàn kho', 'ok');
+        scheduleRender();
       },
+
       async submitShiftClosing(e) {
+        requirePerm('shift.close');
         e.preventDefault();
         const u = state.currentUser;
+        if (!u) return;
         const cartId = u.role === 'admin'
           ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId)
           : u.cartId;
@@ -458,391 +2038,435 @@
           cartId,
           staffName: u.name,
           expectedCash: s.cashTotal,
-          actualCash,
-          cashDiff,
+          actualCash, cashDiff,
           expectedTransfer: s.transferTotal,
-          actualTransfer,
-          transferDiff,
+          actualTransfer, transferDiff,
           at: new Date().toISOString()
         });
-        await syncSharedCatalog();
-        alert(`Đã chốt ca! Lệch tiền mặt: ${cashDiff >= 0 ? '+' : ''}${fmt(cashDiff)}`);
-        render();
+        state.shiftClosings.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+        await dbSet('pos/shiftClosings/' + state.shiftClosings[0].id, state.shiftClosings[0]);
+        toast(`Đã chốt ca! Lệch tiền mặt: ${cashDiff >= 0 ? '+' : ''}${fmt(cashDiff)}`, 'ok');
+        scheduleRender();
       },
+
       async transferStock(e) {
+        requirePerm('stock.transfer');
         e.preventDefault();
         const matId = document.getElementById('trMatId').value;
         const cartId = document.getElementById('trCartId').value;
         const qty = Number(document.getElementById('trQty').value) || 0;
         const mat = state.materials.find(m => m.id === matId);
         if (!mat || qty <= 0) return;
-        if (mat.mainStock < qty) return alert('Kho tổng không đủ!');
-        mat.mainStock -= qty;
-        mat.cartStock[cartId] = (mat.cartStock[cartId] || 0) + qty;
-        await syncSharedCatalog();
-        render();
+        if (Number(mat.mainStock) < qty) return toast('Kho tổng không đủ!', 'error');
+        mat.mainStock = Number(mat.mainStock) - qty;
+        mat.cartStock = mat.cartStock || {};
+        mat.cartStock[cartId] = (Number(mat.cartStock[cartId]) || 0) + qty;
+        await dbSet('pos/materials/' + mat.id + '/mainStock', mat.mainStock);
+        await dbSet('pos/materials/' + mat.id + '/cartStock/' + cartId, mat.cartStock[cartId]);
+        toast('Đã giao nguyên liệu ra xe', 'ok');
+        scheduleRender();
       },
+
       async addMaterial(e) {
+        requirePerm('stock.receive');
         e.preventDefault();
         const name = document.getElementById('matName').value.trim();
         const unit = document.getElementById('matUnit').value.trim() || 'g';
         const totalPrice = Number(document.getElementById('matTotalPrice').value) || 0;
-        const qty = Number(document.getElementById('matQty').value) || 1;
-        if (!name || qty <= 0) return;
+        const qty = Number(document.getElementById('matQty').value) || 0;
+        const el = document.getElementById('matEl');
+        if (!name || qty <= 0) return toast('Nhập tên và số lượng > 0', 'error');
         const cartStock = {};
-        state.carts.forEach(c => cartStock[c.id] = 0);
-        state.materials.push({
-          id: 'm-' + Date.now(),
-          name,
-          unit,
+        state.carts.forEach(c => { cartStock[c.id] = 0; });
+        const rec = {
+          id: (el && el.value.trim()) || ('m-' + Date.now()),
+          name, unit,
           unitCost: totalPrice / qty,
           mainStock: qty,
           cartStock
-        });
-        await syncSharedCatalog();
-        render();
+        };
+        state.materials.push(rec);
+        await dbSet('pos/materials/' + rec.id, rec);
+        toast('Đã lưu kho tổng', 'ok');
+        scheduleRender();
       },
+
       async addExpense(e) {
+        requirePerm('expense.add');
         e.preventDefault();
         const title = document.getElementById('expTitle').value.trim();
         const amount = Number(document.getElementById('expAmount').value) || 0;
-        if (!title || amount <= 0) return;
-        state.expenses.unshift({ id: 'EXP-' + Date.now().toString().slice(-5), date: todayISO(), title, amount });
-        await syncSharedCatalog();
-        render();
+        if (!title || amount <= 0) return toast('Nhập tên và số tiền > 0', 'error');
+        const u = state.currentUser;
+        const cartId = u.role === 'admin'
+          ? (state.selectedCartId === 'all' ? 'all' : state.selectedCartId)
+          : u.cartId;
+        const rec = {
+          id: 'EXP-' + Date.now().toString().slice(-5),
+          date: todayISO(), title, amount, cartId, by: u.name
+        };
+        state.expenses.unshift(rec);
+        await dbSet('pos/expenses/' + rec.id, rec);
+        toast('Đã ghi chi phí', 'ok');
+        scheduleRender();
       },
+
       async addDish(e) {
+        requirePerm('menu.manage');
         e.preventDefault();
         const name = document.getElementById('dishName').value.trim();
         const price = Number(document.getElementById('dishPrice').value) || 0;
         const costRaw = document.getElementById('dishCost').value.trim();
         const matId = document.getElementById('dishMatId').value;
         const matQty = Number(document.getElementById('dishMatQty').value) || 0;
-        if (!name || price <= 0) return;
-        state.menu.push({
+        if (!name || price <= 0) return toast('Nhập tên món và giá > 0', 'error');
+        const dish = {
           id: 'p-' + Date.now(),
-          name,
-          price,
+          name, price,
           manualCost: costRaw === '' ? null : Number(costRaw),
-          recipe: matQty > 0 ? [{ materialId: matId, qty: matQty }] : []
-        });
-        await syncSharedCatalog();
-        render();
+          recipe: (matQty > 0 && matId) ? [{ materialId: matId, qty: matQty }] : []
+        };
+        state.menu.push(dish);
+        await dbSet('pos/menu/' + dish.id, dish);
+        toast('Đã thêm món', 'ok');
+        scheduleRender();
+      },
+    });
+
+/* ==================================================================
+   22-actions-tai-khoan.js
+   actions — tài khoản & hệ thống — Tạo tài khoản, đổi quyền, xoá user, hộp thoại mật khẩu, khởi tạo dữ liệu.
+   ================================================================== */
+
+    Object.assign(posActions, {
+      /** Admin xem thử giao diện của vai trò khác (chỉ đọc). */
+      previewAs(role) {
+        const me = state.currentUser;
+        if (!me) return;
+
+        // Thoát xem thử: phải luôn làm được (nếu không sẽ kẹt trong chế độ chỉ đọc)
+        if (!role) {
+          state.previewRole = null;
+          state.activeTab = 'pos';
+          scheduleRender();
+          return;
+        }
+
+        if (me.role !== 'admin') {
+          toast('Chỉ admin được xem thử giao diện vai trò khác', 'error');
+          return;
+        }
+        if (!['manager', 'staff'].includes(role)) return;
+        state.previewRole = role;
+        state.activeTab = 'pos';
+        scheduleRender();
+        toast('Đang xem thử quyền ' + role.toUpperCase() + ' — chỉ xem', 'info');
+      },
+
+      openUserEdit(userId) {
+        requirePerm('users.manage');
+        const u = state.users.find((x) => x.id === userId);
+        if (!u) return;
+        state.editUser = { id: u.id, name: u.name, role: u.role, phone: String(u.phone || '') };
+        scheduleRender();
+      },
+
+      closeUserEdit() {
+        state.editUser = null;
+        scheduleRender();
+      },
+
+      /** Đổi SĐT và/hoặc mật khẩu của một tài khoản — chỉ admin, phải nhập lại mật khẩu admin. */
+      async saveUserCredentials(e) {
+        e.preventDefault();
+        requirePerm('users.manage');
+        const target = state.editUser;
+        if (!target) return;
+
+        const phone = (document.getElementById('editPhone')?.value || '').trim();
+        const newPass = document.getElementById('editPass')?.value || '';
+        const ownerPass = document.getElementById('editOwnerPass')?.value || '';
+
+        if (!phone) return toast('SĐT không được để trống', 'error');
+        if (state.users.some((x) => String(x.phone) === phone && x.id !== target.id)) {
+          return toast('SĐT này đã có người dùng', 'error');
+        }
+        if (!(await verifyCurrentPassword(ownerPass))) {
+          return toast('Mật khẩu admin không đúng', 'error');
+        }
+
+        const u = state.users.find((x) => x.id === target.id);
+        if (!u) return;
+        u.phone = phone;
+
+        if (newPass) {
+          if (hasFirebase && authReady) {
+            // Mật khẩu nằm ở Firebase Auth — không thể đổi hộ người khác từ client
+            state.editUser = null;
+            saveLocal();
+            await pushUser(u);
+            toast('Đã đổi SĐT. Mật khẩu phải đổi trong Firebase Console', 'info');
+            scheduleRender();
+            return;
+          }
+          if (newPass.length < 1) return toast('Mật khẩu quá ngắn', 'error');
+          const { salt, passHash } = await makePassHash(newPass);
+          u.salt = salt;
+          u.passHash = passHash;
+          delete u.password;
+        }
+
+        saveLocal();
+        await pushUser(u);
+        state.editUser = null;
+        toast('Đã cập nhật tài khoản ' + u.name, 'ok');
+        scheduleRender();
       },
       async addStaff(e) {
+        requirePerm('users.manage');
         e.preventDefault();
         const name = document.getElementById('stName').value.trim();
         const phone = document.getElementById('stPhone').value.trim();
-        const password = document.getElementById('stPass').value.trim();
+        const password = document.getElementById('stPass').value;
         const role = document.getElementById('stRole').value;
         const cartId = document.getElementById('stCart').value;
-        if (!name || !phone || !password) return;
-        state.users.push({ id: 'u-' + Date.now(), name, phone, password, role, cartId });
-        await syncSharedCatalog();
-        alert('Đã tạo tài khoản!');
-        render();
+        if (!name || !phone || !password) return toast('Nhập đủ tên, SĐT, mật khẩu', 'error');
+        if (state.users.some(x => String(x.phone) === phone)) return toast('SĐT đã tồn tại', 'error');
+
+        const pass = await askPassword('Nhập mật khẩu của bạn để tạo tài khoản mới');
+        if (!pass) return;
+        if (!(await verifyCurrentPassword(pass))) return toast('Mật khẩu không đúng', 'error');
+
+        // Nếu Firebase Auth dùng được: tạo luôn tài khoản đăng nhập thật (mật khẩu nằm ở Auth,
+        // không lưu hash trong DB). Nếu không, dùng chế độ dự phòng có hash cục bộ.
+        let id = 'u-' + Date.now();
+        let authCreated = false;
+        if (hasFirebase && authReady) {
+          try {
+            id = await createAuthAccount(phone, password);
+            authCreated = true;
+          } catch (err) {
+            console.warn('[POS] Không tạo được tài khoản Auth:', err && (err.code || err.message));
+          }
+        }
+
+        const rec = { id, name, phone, role, cartId: role === 'admin' ? 'all' : cartId };
+        if (!authCreated) {
+          const { salt, passHash } = await makePassHash(password);
+          rec.salt = salt;
+          rec.passHash = passHash;
+        }
+        state.users.push(rec);
+        await dbSet('pos/users/' + rec.id, rec);
+        toast(authCreated
+          ? 'Đã tạo tài khoản — đăng nhập bằng SĐT ' + phone
+          : 'Đã tạo tài khoản (chế độ dự phòng, chưa có Firebase Auth)', authCreated ? 'ok' : 'info');
+        scheduleRender();
+      },
+
+      submitPassPrompt(e) {
+        e.preventDefault();
+        const v = document.getElementById('reauthPass')?.value || '';
+        const p = state.passPrompt;
+        state.passPrompt = null;
+        if (p) p.resolve(v);
+        scheduleRender();
+      },
+
+      cancelPassPrompt() {
+        const p = state.passPrompt;
+        state.passPrompt = null;
+        if (p) p.resolve(null);
+        scheduleRender();
+      },
+
+      async changeUserRole(userId, role) {
+        requirePerm('users.manage');
+        if (!['admin', 'manager', 'staff'].includes(role)) return;
+        const u = state.users.find(x => x.id === userId);
+        if (!u) return;
+        if (u.id === state.currentUserId && role !== 'admin') {
+          return toast('Không thể tự hạ quyền chính mình', 'error');
+        }
+        const adminCount = state.users.filter(x => x.role === 'admin').length;
+        if (u.role === 'admin' && role !== 'admin' && adminCount <= 1) {
+          return toast('Phải còn ít nhất 1 tài khoản admin', 'error');
+        }
+        const pass = await askPassword('Nhập mật khẩu của bạn để đổi quyền cho ' + u.name);
+        if (!pass) return;
+        if (!(await verifyCurrentPassword(pass))) return toast('Mật khẩu không đúng', 'error');
+
+        u.role = role;
+        u.cartId = role === 'admin' ? 'all' : (u.cartId && u.cartId !== 'all' ? u.cartId : (state.carts[0]?.id || 'cart-1'));
+        saveLocal();
+        await pushUser(u);
+        syncCurrentUser();
+        toast('Đã đổi quyền của ' + u.name + ' thành ' + role, 'ok');
+        scheduleRender();
+      },
+
+      async removeUser(userId) {
+        requirePerm('users.manage');
+        const u = state.users.find(x => x.id === userId);
+        if (!u) return;
+        if (u.id === state.currentUserId) return toast('Không thể xoá chính mình', 'error');
+        if (u.role === 'admin' && state.users.filter(x => x.role === 'admin').length <= 1) {
+          return toast('Phải còn ít nhất 1 tài khoản admin', 'error');
+        }
+        if (!confirm('Xoá tài khoản "' + u.name + '"? Người này sẽ không đăng nhập được nữa.')) return;
+        const pass = await askPassword('Nhập mật khẩu của bạn để xoá tài khoản ' + u.name);
+        if (!pass) return;
+        if (!(await verifyCurrentPassword(pass))) return toast('Mật khẩu không đúng', 'error');
+
+        state.users = state.users.filter(x => x.id !== u.id);
+        saveLocal();
+        if (writable()) {
+          try { await set(ref(db, 'pos/users/' + u.id), null); }
+          catch (e) { toast('Chưa xoá được trên cloud', 'error'); }
+        }
+        toast('Đã xoá tài khoản ' + u.name, 'ok');
+        scheduleRender();
+      },
+
+      async seedRemote() {
+        requirePerm('users.manage');
+        await seedCatalog();
+        state.needsSeed = false;
+        toast('Đã khởi tạo dữ liệu mẫu lên Firebase', 'ok');
+        scheduleRender();
+      },
+
+      async migratePasswords() {
+        requirePerm('users.manage');
+
+        // Đã dùng Firebase Auth: mật khẩu nằm ở Auth, database không được giữ bất kỳ
+        // vật liệu mật khẩu nào (rules cũng chặn field password/passHash/salt).
+        if (hasFirebase && authReady) {
+          let changed = false;
+          state.users.forEach((u) => {
+            if (u.passHash || u.salt || u.password) {
+              delete u.passHash;
+              delete u.salt;
+              delete u.password;
+              changed = true;
+            }
+          });
+          if (!changed) return toast('Database không còn mật khẩu nào', 'ok');
+          state.plainUserCount = 0;
+          saveLocal();
+          await dbSet('pos/users', listToDB(state.users));
+          return toast('Đã xoá mật khẩu khỏi database (dùng Firebase Auth)', 'ok');
+        }
+
+        if (!canHash) return toast('Trình duyệt không hỗ trợ mã hoá (cần https hoặc localhost)', 'error');
+        const changed = await ensurePasswords(state.users);
+        if (!changed) return toast('Không còn mật khẩu dạng chữ thường', 'ok');
+        state.plainUserCount = 0;
+        saveLocal();
+        await dbSet('pos/users', listToDB(state.users));
+        toast('Đã mã hoá mật khẩu và đồng bộ', 'ok');
+        scheduleRender();
       }
-    };
+    });
 
-    function render() {
+/* ==================================================================
+   89-globals.js
+   Gắn ra window để HTML gọi được (onclick="posActions...").
+   ================================================================== */
+
+    window.posActions = posActions;
+    window.render = () => render();
+    // Chỉ mở ở chế độ demo, dùng để test/dev — không tồn tại khi chạy thật.
+    if (DEMO) {
+      window.__pos = {
+        get state() { return state; },
+        get activeTicket() { return getActiveTicket(); },
+        ticketTotal: (t) => ticketTotal(t),
+      };
+    }
+
+/* ==================================================================
+   11-boot.js
+   Khởi động: xác thực, listener, render lần đầu, service worker.
+   (file này được tách ra từ index.html — sửa ở đây rồi chạy: node build.mjs)
+   ================================================================== */
+    /* ============================ BOOT ============================= */
+
+    async function connectAuth() {
+      try {
+        const mod = await Promise.race([
+          import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js'),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout load firebase-auth')), 8000))
+        ]);
+        const auth = mod.getAuth(app);
+        await Promise.race([
+          mod.signInAnonymously(auth),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout signInAnonymously')), 8000))
+        ]);
+        authReady = true;
+      } catch (e) {
+        authReady = false;
+        console.warn('[POS] Anonymous Auth chưa bật (Firebase Console > Authentication > Sign-in method):', e && e.message);
+      }
+    }
+
+    function fatal(msg) {
       const root = document.getElementById('app');
-      const u = state.currentUser;
-      const syncBadge = hasFirebase
-        ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">4G Realtime</span>`
-        : `<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">Lưu tạm máy</span>`;
+      if (!root) return;
+      root.innerHTML = `
+        <div class="p-6">
+          <h1 class="text-lg font-black text-rose-700 mb-2">App không khởi động được</h1>
+          <pre class="text-[11px] whitespace-pre-wrap bg-rose-50 border border-rose-200 rounded-xl p-3 text-rose-900">${esc(msg)}</pre>
+          <p class="text-xs text-slate-500 mt-3">Mở DevTools (F12) &gt; Console để xem chi tiết.</p>
+        </div>`;
+    }
 
-      if (!u) {
-        root.innerHTML = `
-          <div class="p-6 flex-1 flex flex-col justify-center">
-            <div class="flex items-center gap-2 mb-1">
-              <h1 class="text-2xl font-black text-slate-900">Knote Coffee Cart POS</h1>
-              ${syncBadge}
-            </div>
-            <p class="text-sm text-slate-500 mb-5">Chạm nhanh 1 vai trò để test (mật khẩu mặc định: 123)</p>
-            <div class="grid grid-cols-3 gap-2 mb-6">
-              ${state.users.map(user => `
-                <button onclick="posActions.loginQuick('${user.id}')" class="p-3 rounded-xl border bg-white text-left shadow-sm">
-                  <div class="text-[11px] font-bold uppercase text-blue-600">${user.role}</div>
-                  <div class="text-xs font-semibold text-slate-800 mt-0.5">${user.name}</div>
-                </button>
-              `).join('')}
-            </div>
-            <form onsubmit="posActions.loginForm(event)" class="bg-white p-4 rounded-2xl border space-y-3">
-              <input id="loginPhone" placeholder="Số điện thoại" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
-              <input id="loginPass" type="password" placeholder="Mật khẩu" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
-              <button class="w-full bg-slate-900 text-white font-semibold py-2.5 rounded-xl text-sm">Đăng nhập</button>
-            </form>
-          </div>
-        `;
+    async function boot() {
+      // 1) Băm mật khẩu plaintext trong localStorage (dữ liệu trên cloud: xem securityBanner).
+      try {
+        if (await ensurePasswords(state.users)) saveLocal();
+      } catch (e) { console.warn('[POS] hash mật khẩu lỗi:', e); }
+      state.plainUserCount = state.users.filter(x => typeof x.password === 'string').length;
+
+      // 1b) Một lần: đưa admin về đăng nhập 8888 / 1
+      try { await ensureDefaultAdmin(); } catch (e) { console.warn('[POS] ensureDefaultAdmin:', e); }
+
+      // 2) Vẽ UI NGAY, không chờ mạng — trước đây chờ Firebase xong mới vẽ nên bị trắng trang.
+      render();
+
+      if (!hasFirebase) return;
+
+      try {
+        app = initializeApp(FIREBASE_CONFIG);
+        db = getDatabase(app);
+      } catch (e) {
+        db = null;
+        console.error('[POS] Firebase init failed:', e);
+        toast('Không khởi tạo được Firebase — dùng dữ liệu trên máy', 'error');
         return;
       }
 
-      const subtotal = state.cart.reduce((s, it) => s + it.unitPrice * it.qty, 0);
-      const finalTotal = Math.max(0, subtotal - (Number(state.discount) || 0) + (Number(state.surcharge) || 0));
-      const filteredMenu = state.menu.filter(d => d.name.toLowerCase().includes((state.searchQuery || '').toLowerCase()));
+      // 3) Thử đăng nhập ẩn danh tối đa 4s, rồi lắng nghe realtime dù có auth hay không
+      //    (rules đang mở nên vẫn đọc/ghi được; khi bạn siết rules thì auth mới là điều kiện).
+      await Promise.race([connectAuth(), new Promise(r => setTimeout(r, 4000))]);
+      scheduleRender();
+      startRealtimeListeners();
 
-      let bodyHtml = '';
-
-      if (state.activeTab === 'pos') {
-        bodyHtml = `
-          ${renderTodayRevenueBanner(u, state.selectedCartId)}
-          <input value="${state.searchQuery}" oninput="posActions.setSearch(this.value)" placeholder="Gõ tên món để tìm nhanh..." class="w-full border bg-white rounded-xl px-3.5 py-2.5 text-sm mb-3" />
-          <div class="grid grid-cols-2 gap-2.5 mb-4">
-            ${filteredMenu.map(d => `
-              <button onclick="posActions.openDishModal('${d.id}')" class="bg-white border rounded-2xl p-3 text-left shadow-sm">
-                <div class="font-bold text-sm text-slate-900">${d.name}</div>
-                <div class="text-blue-600 font-extrabold text-sm mt-1">${fmt(d.price)}</div>
-                ${u.role === 'admin' ? `<div class="text-[11px] text-slate-400 mt-0.5">Cost: ${fmt(getDishCost(d))}</div>` : ''}
-              </button>
-            `).join('')}
-          </div>
-          <div class="bg-white border rounded-2xl p-3.5 space-y-2.5">
-            <div class="font-bold text-sm flex justify-between">
-              <span>Bill hiện tại (${state.cart.reduce((s, i) => s + i.qty, 0)} ly)</span>
-              ${state.cart.length ? `<button onclick="posActions.clearCart()" class="text-xs text-rose-600">Xóa hết</button>` : ''}
-            </div>
-            ${state.cart.map((it, idx) => `
-              <div class="flex justify-between items-center text-xs border-b pb-1.5">
-                <div>
-                  <div class="font-semibold">${it.qty}x ${it.name}</div>
-                  ${it.toppingNames.length ? `<div class="text-slate-400">+ ${it.toppingNames.join(', ')}</div>` : ''}
-                </div>
-                <div class="flex items-center gap-2">
-                  <span class="font-bold">${fmt(it.unitPrice * it.qty)}</span>
-                  <button onclick="posActions.removeCartItem(${idx})" class="text-rose-500">✕</button>
-                </div>
-              </div>
-            `).join('') || `<div class="text-xs text-slate-400">Chạm món ở trên để thêm vào bill</div>`}
-            <div class="grid grid-cols-2 gap-2">
-              <div>
-                <label class="text-[11px] text-slate-500">Giảm giá (đ)</label>
-                <input type="number" value="${state.discount}" oninput="posActions.setDiscount(this.value)" class="w-full border rounded-lg px-2.5 py-1.5 text-sm" />
-              </div>
-              <div>
-                <label class="text-[11px] text-slate-500">Tăng giá (đ)</label>
-                <input type="number" value="${state.surcharge}" oninput="posActions.setSurcharge(this.value)" class="w-full border rounded-lg px-2.5 py-1.5 text-sm" />
-              </div>
-            </div>
-            <input value="${state.priceNote}" oninput="posActions.setPriceNote(this.value)" placeholder="Lý do giảm/tăng giá..." class="w-full border rounded-lg px-2.5 py-1.5 text-xs" />
-            <div class="grid grid-cols-2 gap-2">
-              <button onclick="posActions.setPayment('cash')" class="py-2 rounded-xl text-xs font-bold border ${state.paymentMethod==='cash' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white'}">Tiền mặt</button>
-              <button onclick="posActions.setPayment('transfer')" class="py-2 rounded-xl text-xs font-bold border ${state.paymentMethod==='transfer' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white'}">Chuyển khoản</button>
-            </div>
-            <button onclick="posActions.checkoutOrder()" class="w-full bg-slate-900 text-white font-extrabold py-3 rounded-xl text-sm">Thanh toán ${fmt(finalTotal)}</button>
-          </div>
-        `;
-      } else if (state.activeTab === 'orders') {
-        const visibleOrders = state.orders.filter(o =>
-          u.role === 'admin' ? (state.selectedCartId === 'all' || o.cartId === state.selectedCartId) : o.cartId === u.cartId
-        );
-        bodyHtml = `
-          ${renderTodayRevenueBanner(u, state.selectedCartId)}
-          <div class="space-y-2 mb-4">
-            ${visibleOrders.map(o => `
-              <div class="bg-white border rounded-xl p-3 text-xs ${o.deleted ? 'opacity-50 line-through' : ''}">
-                <div class="flex justify-between font-bold">
-                  <span>${o.id} • ${o.paymentMethod === 'cash' ? 'Tiền mặt' : 'CK'}</span>
-                  <span>${fmt(o.finalTotal)}</span>
-                </div>
-                <div class="text-slate-500 mt-0.5">${o.items.map(i => `${i.qty}x ${i.name}`).join(', ')}</div>
-                <div class="flex justify-between items-center mt-1.5">
-                  <span class="text-slate-400">${o.staffName} • ${(o.createdAt||'').slice(11,16)}</span>
-                  ${(!o.deleted && u.role !== 'staff') ? `<button onclick="posActions.deleteOrder('${o.id}')" class="text-rose-600 font-semibold">Xóa món</button>` : ''}
-                </div>
-              </div>
-            `).join('') || `<div class="text-xs text-slate-400">Chưa có đơn nào</div>`}
-          </div>
-          ${u.role === 'admin' ? `
-            <div class="bg-rose-50 border border-rose-200 rounded-xl p-3">
-              <div class="font-bold text-xs text-rose-800 mb-1.5">Nhật ký xóa món (${state.deletedLogs.length})</div>
-              ${state.deletedLogs.map(l => `<div class="text-xs text-rose-900 border-b border-rose-100 py-1"><b>${l.orderId}</b> (${fmt(l.amount)}) — ${l.deletedBy}: "${l.reason}"</div>`).join('') || `<div class="text-xs text-rose-600">Chưa có</div>`}
-            </div>
-          ` : ''}
-        `;
-      } else if (state.activeTab === 'shift') {
-        const cartId = u.role === 'admin' ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId) : u.cartId;
-        const s = getTodaySummaryByCart(cartId);
-        const lastShift = state.shiftClosings[0];
-        bodyHtml = `
-          ${renderTodayRevenueBanner(u, state.selectedCartId)}
-          <form onsubmit="posActions.submitShiftClosing(event)" class="bg-white border rounded-2xl p-4 space-y-3 mb-4">
-            <div class="font-bold text-sm">Kết bill & Chốt ca hôm nay</div>
-            <div class="text-xs text-slate-500">Lý thuyết: Tiền mặt <b>${fmt(s.cashTotal)}</b> • CK <b>${fmt(s.transferTotal)}</b></div>
-            <input id="actualCash" type="number" value="${s.cashTotal}" class="w-full border rounded-xl px-3 py-2 text-sm" required />
-            <input id="actualTransfer" type="number" value="${s.transferTotal}" class="w-full border rounded-xl px-3 py-2 text-sm" required />
-            <button class="w-full bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm">Xác nhận chốt ca</button>
-          </form>
-          ${lastShift ? `
-            <div class="bg-white border rounded-xl p-3 text-xs">
-              <div class="font-bold">Chốt ca gần nhất (${lastShift.staffName})</div>
-              <div>Tiền mặt: thực ${fmt(lastShift.actualCash)} / lý thuyết ${fmt(lastShift.expectedCash)} →
-                <b class="${lastShift.cashDiff < 0 ? 'text-rose-600' : lastShift.cashDiff > 0 ? 'text-amber-600' : 'text-emerald-600'}">
-                  ${lastShift.cashDiff < 0 ? 'Âm két ' : lastShift.cashDiff > 0 ? 'Dư ' : 'Khớp '}${fmt(Math.abs(lastShift.cashDiff))}
-                </b>
-              </div>
-            </div>
-          ` : ''}
-        `;
-      } else if (state.activeTab === 'stock') {
-        bodyHtml = `
-          <div class="bg-white border rounded-2xl p-3.5 mb-3 space-y-2 text-xs">
-            <div class="font-bold text-sm">Tồn kho tổng & Từng xe</div>
-            ${state.materials.map(m => `
-              <div class="border-b pb-2">
-                <div class="flex justify-between font-semibold"><span>${m.name}</span><span>Tổng: ${Math.round(m.mainStock)} ${m.unit}</span></div>
-                <div class="flex gap-3 text-slate-500 mt-0.5">
-                  ${state.carts.map(c => `<span>${c.name.split('—')[0].trim()}: <b>${Math.round((m.cartStock && m.cartStock[c.id]) || 0)}</b> ${m.unit}</span>`).join('')}
-                </div>
-              </div>
-            `).join('')}
-          </div>
-          ${u.role === 'admin' ? `
-            <form onsubmit="posActions.transferStock(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
-              <div class="font-bold text-sm">Giao nguyên liệu ra xe</div>
-              <select id="trMatId" class="w-full border rounded-xl px-3 py-2 text-xs">${state.materials.map(m => `<option value="${m.id}">${m.name} (${Math.round(m.mainStock)})</option>`).join('')}</select>
-              <div class="grid grid-cols-2 gap-2">
-                <select id="trCartId" class="border rounded-xl px-3 py-2 text-xs">${state.carts.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select>
-                <input id="trQty" type="number" placeholder="Số lượng" class="border rounded-xl px-3 py-2 text-xs" required />
-              </div>
-              <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Giao cho xe</button>
-            </form>
-            <form onsubmit="posActions.addMaterial(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
-              <div class="font-bold text-sm">Nhập mua nguyên liệu</div>
-              <input id="matName" placeholder="Tên nguyên liệu" class="w-full border rounded-xl px-3 py-2 text-xs" required />
-              <div class="grid grid-cols-3 gap-2">
-                <input id="matUnit" placeholder="g/ml" class="border rounded-xl px-2 py-2 text-xs" required />
-                <input id="matQty" type="number" placeholder="Tổng SL" class="border rounded-xl px-2 py-2 text-xs" required />
-                <input id="matTotalPrice" type="number" placeholder="Tổng tiền" class="border rounded-xl px-2 py-2 text-xs" required />
-              </div>
-              <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Lưu kho tổng</button>
-            </form>
-          ` : ''}
-        `;
-      } else if (state.activeTab === 'admin') {
-        const fromDate = document.getElementById('fromDate')?.value || todayISO();
-        const toDate = document.getElementById('toDate')?.value || todayISO();
-        const rangeOrders = state.orders.filter(o => {
-          const d = (o.createdAt || '').slice(0, 10);
-          const okCart = state.selectedCartId === 'all' || o.cartId === state.selectedCartId;
-          return !o.deleted && okCart && d >= fromDate && d <= toDate;
-        });
-        const rev = rangeOrders.reduce((s, o) => s + o.finalTotal, 0);
-        const cost = rangeOrders.reduce((s, o) => s + (o.totalCost || 0), 0);
-        const expTotal = state.expenses.filter(e => e.date >= fromDate && e.date <= toDate).reduce((s, e) => s + e.amount, 0);
-        const gross = rev - cost;
-        const net = gross - expTotal;
-
-        bodyHtml = `
-          ${renderTodayRevenueBanner(u, state.selectedCartId)}
-          <div class="bg-white border rounded-2xl p-3.5 space-y-2.5 mb-3">
-            <div class="font-bold text-sm">Báo cáo khoảng ngày</div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <input id="fromDate" type="date" value="${fromDate}" onchange="render()" class="border rounded-lg px-2 py-1.5" />
-              <input id="toDate" type="date" value="${toDate}" onchange="render()" class="border rounded-lg px-2 py-1.5" />
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <div class="bg-slate-50 p-2.5 rounded-xl">Doanh thu: <b>${fmt(rev)}</b></div>
-              <div class="bg-slate-50 p-2.5 rounded-xl">Giá cost: <b>${fmt(cost)}</b></div>
-              <div class="bg-emerald-50 p-2.5 rounded-xl">Lãi gộp: <b>${fmt(gross)}</b></div>
-              <div class="bg-indigo-50 p-2.5 rounded-xl">Lãi ròng: <b>${fmt(net)}</b></div>
-            </div>
-          </div>
-          <form onsubmit="posActions.addExpense(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
-            <div class="font-bold text-sm">Thêm chi phí vận hành</div>
-            <div class="grid grid-cols-2 gap-2">
-              <input id="expTitle" placeholder="VD: Tiền đá" class="border rounded-xl px-3 py-2 text-xs" required />
-              <input id="expAmount" type="number" placeholder="Số tiền" class="border rounded-xl px-3 py-2 text-xs" required />
-            </div>
-            <button class="w-full bg-amber-600 text-white font-bold py-2 rounded-xl text-xs">Ghi chi phí</button>
-          </form>
-          <form onsubmit="posActions.addDish(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
-            <div class="font-bold text-sm">Thêm món Menu</div>
-            <input id="dishName" placeholder="Tên món" class="w-full border rounded-xl px-3 py-2 text-xs" required />
-            <div class="grid grid-cols-2 gap-2">
-              <input id="dishPrice" type="number" placeholder="Giá bán" class="border rounded-xl px-3 py-2 text-xs" required />
-              <input id="dishCost" type="number" placeholder="Cost (trống=tự tính)" class="border rounded-xl px-3 py-2 text-xs" />
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <select id="dishMatId" class="border rounded-xl px-2 py-2 text-xs">${state.materials.map(m => `<option value="${m.id}">${m.name}</option>`).join('')}</select>
-              <input id="dishMatQty" type="number" placeholder="Định lượng/ly" class="border rounded-xl px-3 py-2 text-xs" />
-            </div>
-            <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Thêm món</button>
-          </form>
-          <form onsubmit="posActions.addStaff(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
-            <div class="font-bold text-sm">Thêm nhân viên / Quản lý</div>
-            <div class="grid grid-cols-2 gap-2">
-              <input id="stName" placeholder="Tên" class="border rounded-xl px-3 py-2 text-xs" required />
-              <input id="stPhone" placeholder="SĐT" class="border rounded-xl px-3 py-2 text-xs" required />
-            </div>
-            <div class="grid grid-cols-3 gap-2">
-              <input id="stPass" placeholder="Mật khẩu" class="border rounded-xl px-2 py-2 text-xs" required />
-              <select id="stRole" class="border rounded-xl px-2 py-2 text-xs"><option value="staff">Nhân viên</option><option value="manager">Quản lý</option></select>
-              <select id="stCart" class="border rounded-xl px-2 py-2 text-xs">${state.carts.map(c => `<option value="${c.id}">${c.name.split('—')[0].trim()}</option>`).join('')}</select>
-            </div>
-            <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Tạo tài khoản</button>
-          </form>
-        `;
+      if (DEMO && params.has('as')) {
+        const target = state.users.find(x => x.id === params.get('as'));
+        if (target) posActions.loginQuick(target.id);
       }
 
-      let modalHtml = '';
-      if (state.modalOrderItem) {
-        const dish = state.menu.find(d => d.id === state.modalOrderItem.dishId);
-        modalHtml = `
-          <div class="fixed inset-0 bg-black/50 flex items-end justify-center z-50">
-            <div class="bg-white w-full max-w-xl rounded-t-3xl p-4 space-y-3">
-              <div class="flex justify-between items-center">
-                <div class="font-bold text-base">${dish.name}</div>
-                <button onclick="posActions.closeModal()" class="text-slate-400 font-bold">✕</button>
-              </div>
-              <div class="flex flex-wrap gap-2">
-                ${state.toppings.map(t => {
-                  const active = state.modalOrderItem.selectedToppings.includes(t.id);
-                  return `<button onclick="posActions.toggleTopping('${t.id}')" class="px-3 py-1.5 rounded-xl text-xs border ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50'}">${t.name} +${fmt(t.price)}</button>`;
-                }).join('')}
-              </div>
-              <div class="flex items-center justify-between pt-2">
-                <div class="flex items-center gap-3">
-                  <button onclick="posActions.stepQty(-1)" class="w-9 h-9 rounded-full border font-bold">-</button>
-                  <span class="font-bold">${state.modalOrderItem.qty}</span>
-                  <button onclick="posActions.stepQty(1)" class="w-9 h-9 rounded-full border font-bold">+</button>
-                </div>
-                <button onclick="posActions.addModalItemToCart()" class="bg-slate-900 text-white font-bold px-5 py-2.5 rounded-xl text-sm">Thêm vào bill</button>
-              </div>
-            </div>
-          </div>
-        `;
+      if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+        navigator.serviceWorker.register('sw.js').catch(() => {});
       }
-
-      root.innerHTML = `
-        <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b px-4 py-2.5 flex items-center justify-between gap-2">
-          <div>
-            <div class="flex items-center gap-1.5">
-              <span class="text-xs font-extrabold text-slate-900">${u.name}</span>
-              ${syncBadge}
-            </div>
-            ${u.role === 'admin' ? `
-              <select onchange="posActions.setCart(this.value)" class="text-[11px] text-slate-600 bg-slate-100 rounded px-1.5 py-0.5 mt-0.5">
-                <option value="all" ${state.selectedCartId==='all'?'selected':''}>Tất cả xe</option>
-                ${state.carts.map(c => `<option value="${c.id}" ${state.selectedCartId===c.id?'selected':''}>${c.name}</option>`).join('')}
-              </select>
-            ` : `<div class="text-[11px] text-slate-400">${state.carts.find(c=>c.id===u.cartId)?.name || ''}</div>`}
-          </div>
-          <button onclick="posActions.logout()" class="text-xs font-semibold text-rose-600 bg-rose-50 px-2.5 py-1.5 rounded-lg">Thoát</button>
-        </header>
-        <main class="p-3.5 flex-1">${bodyHtml}</main>
-        <nav class="fixed bottom-0 left-0 right-0 max-w-xl mx-auto bg-white border-t grid ${u.role === 'admin' ? 'grid-cols-5' : 'grid-cols-4'} text-[11px] font-semibold">
-          <button onclick="posActions.setTab('pos')" class="py-2.5 ${state.activeTab==='pos'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Bán hàng</button>
-          <button onclick="posActions.setTab('orders')" class="py-2.5 ${state.activeTab==='orders'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Đơn & Hủy</button>
-          <button onclick="posActions.setTab('shift')" class="py-2.5 ${state.activeTab==='shift'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Chốt ca</button>
-          <button onclick="posActions.setTab('stock')" class="py-2.5 ${state.activeTab==='stock'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Kho</button>
-          ${u.role === 'admin' ? `<button onclick="posActions.setTab('admin')" class="py-2.5 ${state.activeTab==='admin'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Quản trị</button>` : ''}
-        </nav>
-        ${modalHtml}
-      `;
     }
 
-    startRealtimeListeners();
-    render();
+    boot().catch((e) => {
+      console.error(e);
+      fatal(e && e.stack ? e.stack : String(e));
+    });
+  </script>
   </script>
 </body>
 </html>
