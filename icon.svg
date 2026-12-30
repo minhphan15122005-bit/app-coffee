@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Knote Coffee Cart POS">
+  <rect width="512" height="512" rx="96" fill="#0f172a"/>
+  <path d="M136 176h176v112a88 88 0 0 1-88 88h-0a88 88 0 0 1-88-88z" fill="#f8fafc"/>
+  <path d="M312 200h32a48 48 0 0 1 0 96h-32" fill="none" stroke="#f8fafc" stroke-width="24" stroke-linecap="round"/>
+  <path d="M108 416h240" stroke="#38bdf8" stroke-width="24" stroke-linecap="round"/>
+  <path d="M176 140c0-16 16-16 16-32M216 140c0-16 16-16 16-32M256 140c0-16 16-16 16-32" stroke="#38bdf8" stroke-width="20" stroke-linecap="round" fill="none"/>
+</svg>
