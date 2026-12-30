@@ -10,6 +10,8 @@
   <title>Knote Coffee Cart POS — Đồng bộ 4G</title>
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-title" content="Knote POS" />
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body {
@@ -63,7 +65,7 @@
     /* ============================ CONFIG ============================ */
 
     const FIREBASE_CONFIG = window.POS_CONFIG || {
-      apiKey: "AIzaSyDKzt6YGVfcuJ04_CVXLz6QUuEQzxkQBXI",
+      apiKey: "AIzaSyDKzt6YGvFcuJB4_CVXLz6QUuEQzxkQBXI",
       authDomain: "coffee-pos-7080e.firebaseapp.com",
       databaseURL: "https://coffee-pos-7080e-default-rtdb.asia-southeast1.firebasedatabase.app",
       projectId: "coffee-pos-7080e"
@@ -631,10 +633,11 @@
     async function verifyCurrentPassword(pass) {
       const u = state.currentUser;
       if (!u) return false;
-      if (hasFirebase && authReady && u.email) {
+      const email = u.email || loginEmailOf(u);
+      if (hasFirebase && authReady && email) {
         try {
           const mod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
-          const cred = mod.EmailAuthProvider.credential(u.email, pass);
+          const cred = mod.EmailAuthProvider.credential(email, pass);
           await mod.reauthenticateWithCredential(mod.getAuth(app).currentUser, cred);
           return true;
         } catch (e) {
